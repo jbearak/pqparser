@@ -47,27 +47,30 @@ test("gzip and brotli bombs stop at the module's budget", () => {
     [BROTLI, brotli],
   ]) {
     const r = pq.openParquet(parquet({ rows: 2, codec, uncompressed: 8, body }));
-    assert.match(thrown(() => r.readColumns([0])).code, /^DTA_(CORRUPT|TOO_LARGE)$/);
-    // The budget is 256 MiB and 16 bytes a byte of the file; a buffer that
-    // grows by doubling leaves the memory it grew out of behind.
-    assert.ok(memory(r) < 640 * MiB, `codec ${codec}: ${memory(r) / MiB} MiB`);
+    assert.equal(thrown(() => r.readColumns([0])).code, "DTA_TOO_LARGE");
+    // The budget is 256 MiB and 16 bytes a byte of the file, counting both
+    // blocks while a growing buffer is copied.
+    assert.ok(memory(r) < 400 * MiB, `codec ${codec}: ${memory(r) / MiB} MiB`);
   }
 });
 
-test("lists of booleans that are not there: the footer and page headers are refused, not spun on", () => {
-  // arrow-rs skips each claimed boolean without reading it: these took a
-  // second or so each, and a few hundred such lists would take hours.
-  const footer = parquet({ rows: 2, body: TWO, footer: (t) => boolLists(t, 100, 2, 2 ** 28) });
-  const e = thrown(() => pq.openParquet(footer));
-  assert.equal(e.code, "DTA_CORRUPT", e.message);
-  const r = pq.openParquet(parquet({ rows: 2, body: TWO, header: (t) => boolLists(t, 100, 2, 2 ** 28) }));
-  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
-  // The same in a page that an offset index points at: arrow-rs reads it whole.
-  const indexed = pq.openParquet(parquet({ rows: 2, body: TWO, pageIndex: true, header: (t) => boolLists(t, 100, 2, 2 ** 28) }));
-  assert.equal(thrown(() => indexed.readColumns([0])).code, "DTA_CORRUPT");
-  // Lists hidden in the bytes of a list of booleans.
-  const hidden = parquet({ rows: 2, body: TWO, footer: (t) => hiddenBoolLists(t, 100, 2, 2 ** 28) });
-  assert.equal(thrown(() => pq.openParquet(hidden)).code, "DTA_CORRUPT");
+test("lists that claim elements that are not there are refused, not spun on", () => {
+  // arrow-rs 60.1 skipped each claimed boolean without reading it, and a
+  // double past the end of a page header without noticing: each of these
+  // lists took a second or so, and a few hundred would take hours. A list
+  // in the footer, in page headers (read as a stream, or whole where an
+  // offset index points), of doubles, and lists hidden in a list of booleans.
+  const t = performance.now();
+  const footer = parquet({ rows: 2, body: TWO, footer: (t) => boolLists(t, 100, 16, 2 ** 28) });
+  assert.equal(thrown(() => pq.openParquet(footer)).code, "DTA_CORRUPT");
+  for (const o of [{}, { pageIndex: true }]) {
+    for (const header of [(t) => boolLists(t, 100, 16, 2 ** 28), (t) => t.head(100, 9).listHead(2 ** 27, 7)]) {
+      const r = pq.openParquet(parquet({ rows: 2, body: TWO, header, ...o }));
+      assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+    }
+  }
+  pq.openParquet(parquet({ rows: 2, body: TWO, footer: (t) => hiddenBoolLists(t, 100, 16, 2 ** 28) }));
+  assert.ok(performance.now() - t < 1000, `${performance.now() - t} ms`);
 });
 
 test("a well-formed file with an offset index reads", () => {
@@ -113,12 +116,12 @@ test("many columns of one name whose annotations do not fit: mended in a few rea
 });
 
 test("reading many columns does not look each one up in a list", () => {
-  const leaves = Array.from({ length: 150000 }, (_, k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
+  const leaves = Array.from({ length: 200000 }, (_, k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
   const r = pq.openParquet(parquet({ rows: 1, schema: leaves, body: Buffer.alloc(4) }));
   const all = leaves.map((_, k) => k);
   const t = performance.now();
-  assert.equal(r.readColumns(all).length, 150000);
-  assert.ok(performance.now() - t < 3000, `${performance.now() - t} ms`);
+  assert.equal(r.readColumns(all).length, 200000);
+  assert.ok(performance.now() - t < 4000, `${performance.now() - t} ms`);
 });
 
 test("a value label code named like an Object method is not a missing value", () => {

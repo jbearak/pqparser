@@ -772,7 +772,7 @@ export class ParquetReader implements TableReader {
       core.with([new Uint8Array(fields.buffer), modes, new Uint8Array(Float64Array.from(part).buffer)], ([f, m, r]) => {
         try {
           core.call((x) => x.pq_read(f, m, distinct.length, r, part.length / 2));
-          const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory()), 11 * distinct.length).slice();
+          const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory(), true), 11 * distinct.length).slice();
           vars.forEach((v, j) => place(core, out[j], dir.subarray(11 * j, 11 * j + 11), at, n, v, levels[j], rowOf));
         } finally {
           core.readEnd();

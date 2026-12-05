@@ -28,12 +28,15 @@ def crates():
     seen = set()
     for line in out.splitlines():
         m = re.match(r"(\S+) v(\S+)( \(.*\))?", line)
-        if m and not m.group(3):
+        # Crates from crates.io, and those patched in vendor/.
+        if m and (not m.group(3) or "/vendor/" in m.group(3)):
             seen.add((m.group(1), m.group(2)))
     return sorted(seen)
 
 
 def source(name, version):
+    if (ROOT / "vendor" / name).is_dir():
+        return ROOT / "vendor" / name
     home = os.environ.get("CARGO_HOME", os.path.expanduser("~/.cargo"))
     found = glob.glob(f"{home}/registry/src/*/{name}-{version}")
     if not found:

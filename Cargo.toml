@@ -26,3 +26,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# arrow-rs's parquet 60.1.0 with its Thrift skip mended: see vendor/README.md.
+[patch.crates-io]
+parquet = { path = "vendor/parquet" }

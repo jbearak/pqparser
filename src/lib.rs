@@ -123,38 +123,6 @@ impl Read for HostRead {
     }
 }
 
-/// The file from `start`, read through `inner`. arrow-rs reads only page
-/// headers so (the footer is read whole, by `load`); it also asks for one
-/// at a page it has read the header of, and then does not read. Before the
-/// first read, the bytes at `start` are checked to be a Thrift struct, as
-/// `thrift_struct` says.
-struct Checked {
-    inner: BufReader<HostRead>,
-    file: Host,
-    start: u64,
-    checked: bool,
-}
-
-impl Read for Checked {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if !self.checked {
-            let left = self.file.len.saturating_sub(self.start);
-            let mut n = 4096;
-            loop {
-                let b = self.file.get_bytes(self.start, n.min(left) as usize).map_err(std::io::Error::other)?;
-                match thrift_struct(&b) {
-                    Ok(()) => break,
-                    // Cut short: read more, up to `MAX_HEADER` bytes.
-                    Err(true) if n < left && n < MAX_HEADER => n = n.saturating_mul(4),
-                    Err(_) => return Err(std::io::Error::other(format!("the page header at byte {} is damaged", self.start))),
-                }
-            }
-            self.checked = true;
-        }
-        self.inner.read(buf)
-    }
-}
-
 impl Length for Host {
     fn len(&self) -> u64 {
         self.len
@@ -162,11 +130,10 @@ impl Length for Host {
 }
 
 impl ChunkReader for Host {
-    type T = Checked;
+    type T = BufReader<HostRead>;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        let inner = BufReader::with_capacity(64 << 10, HostRead { at: start.min(self.len), end: self.len });
-        Ok(Checked { inner, file: *self, start, checked: false })
+        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(self.len), end: self.len }))
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
@@ -179,11 +146,6 @@ impl ChunkReader for Host {
         let mut v = vec![0u8; length];
         if length > 0 && unsafe { host_read(v.as_mut_ptr(), length, start as f64) } != 0 {
             return Err(parquet::errors::ParquetError::General("reading the file failed".into()));
-        }
-        // With offset indexes, arrow-rs reads a page with its header so. (A
-        // header cut short is arrow-rs's to refuse: it reads no further.)
-        if PAGES.with(|p| p.borrow().contains(&start)) && thrift_struct(&v) == Err(false) {
-            return Err(parquet::errors::ParquetError::General(format!("the page header at byte {start} is damaged")));
         }
         Ok(v.into())
     }
@@ -230,8 +192,6 @@ struct State {
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// Where the pages of chunks with offset indexes start (each chunk's first page too).
-    static PAGES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
 }
 
 /// Hand `bytes` to JavaScript (`pq_result` and `pq_result_len`).
@@ -298,17 +258,6 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
     LIMIT.store(FLOOR.saturating_add((len as usize).saturating_mul(PER_BYTE)).min(CEILING), Relaxed);
     match load(&file) {
         Ok(Loaded { meta, footer, ignored }) => {
-            let mut pages = std::collections::HashSet::new();
-            for (g, group) in meta.row_groups().iter().enumerate() {
-                let index = meta.page_index_for_row_group(g);
-                for (c, chunk) in group.columns().iter().enumerate() {
-                    if let Some(i) = index.offset_index(c) {
-                        pages.insert(chunk.byte_range().0);
-                        pages.extend(i.page_locations().iter().map(|p| p.offset as u64));
-                    }
-                }
-            }
-            PAGES.with(|p| *p.borrow_mut() = pages);
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
                     file,
@@ -356,22 +305,16 @@ fn offset_indexes_fit(meta: &ParquetMetaData) -> bool {
     lo <= hi && hi.saturating_sub(lo) <= MAX_INDEX_SPAN && all <= MAX_INDEX_SPAN
 }
 
-/// Whether each offset index is a Thrift struct (see `thrift_struct`).
-fn offset_indexes_parse(file: &Host, meta: &ParquetMetaData) -> bool {
-    meta.row_groups().iter().flat_map(|g| g.columns()).all(|c| match (c.offset_index_offset(), c.offset_index_length()) {
-        (Some(at), Some(n)) => match (u64::try_from(at), usize::try_from(n)) {
-            (Ok(at), Ok(n)) => file.get_bytes(at, n).is_ok_and(|b| thrift_struct(&b).is_ok()),
-            _ => false,
-        },
-        _ => true,
-    })
+/// The footer alone: the offset indexes are read after, by `with_offset_indexes`.
+fn footer_only(r: ParquetMetaDataReader) -> ParquetMetaDataReader {
+    r.with_column_index_policy(PageIndexPolicy::Skip).with_offset_index_policy(PageIndexPolicy::Skip)
 }
 
 /// The metadata with the offset indexes, when the file has them, they span
 /// at most `MAX_INDEX_SPAN` bytes, and they read. They only spare a read
 /// some pages, so without them a file reads the same.
 fn with_offset_indexes(file: &Host, meta: ParquetMetaData) -> ParquetMetaData {
-    if !offset_indexes_fit(&meta) || !offset_indexes_parse(file, &meta) {
+    if !offset_indexes_fit(&meta) {
         return meta;
     }
     let mut r = ParquetMetaDataReader::new_with_metadata(meta.clone())
@@ -401,16 +344,14 @@ fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
 
 /// The footer, and the offset indexes when there are any and they read.
 fn load(file: &Host) -> Result<Loaded, String> {
-    let mut footer = footer_bytes(file)?;
-    if thrift_struct(&footer).is_err() {
-        return Err("the footer is damaged".into());
-    }
-    match ParquetMetaDataReader::decode_metadata(&footer) {
+    let e = match footer_only(ParquetMetaDataReader::new()).parse_and_finish(file) {
         Ok(meta) if !zero_dictionary_offset(&meta) && !unknown_logical(&meta) => {
             return Ok(Loaded { meta: true_rows(with_offset_indexes(file, meta)), footer: None, ignored: Vec::new() })
         }
-        _ => {}
-    }
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    let mut footer = footer_bytes(file).map_err(|f| e.clone().unwrap_or(f))?;
     // arrow-rs refuses some footers other readers take; each is mended and
     // the footer read again.
     let mut ignored = Vec::new();
@@ -553,13 +494,9 @@ impl Thrift<'_> {
         }
         match ty {
             1 | 2 if in_field => {}
-            // A boolean in a list or map: arrow-rs reads none of its bytes, and
-            // Parquet's metadata has none, so it is refused.
-            1 | 2 => return None,
-            3 => self.at = self.at.checked_add(1)?,
+            1..=3 => self.at = self.at.checked_add(1)?,
             4..=6 => drop(self.varint()?),
             7 => self.at = self.at.checked_add(8)?,
-            13 => self.at = self.at.checked_add(16)?,
             8 => {
                 let n = usize::try_from(self.varint()?).ok()?;
                 self.at = self.at.checked_add(n)?;
@@ -592,20 +529,6 @@ impl Thrift<'_> {
         (self.at <= self.b.len()).then_some(())
     }
 }
-
-/// Whether `b` starts with a whole Thrift struct (compact protocol). Footers,
-/// page headers and offset indexes are checked so before arrow-rs reads
-/// them: arrow-rs skips a list of booleans without reading it, so a list
-/// header of six bytes, claiming two billion of them, keeps it busy for
-/// seconds, and a few hundred such headers for hours.
-/// Err(true): `b` ends before the struct does.
-fn thrift_struct(b: &[u8]) -> Result<(), bool> {
-    let mut t = Thrift { b, at: 0 };
-    t.skip(12, false, 0).ok_or(t.at >= b.len())
-}
-
-/// The most bytes a page header may take.
-const MAX_HEADER: u64 = 64 << 20;
 
 fn varint(out: &mut Vec<u8>, mut z: u64) {
     while z >= 0x80 {
