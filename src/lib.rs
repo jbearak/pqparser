@@ -98,6 +98,9 @@ extern "C" {
     fn host_read(ptr: *mut u8, len: usize, offset: f64) -> i32;
 }
 
+/// The most bytes a page header may take.
+const MAX_HEADER: u64 = 64 << 20;
+
 /// The file, read through JavaScript.
 #[derive(Clone, Copy)]
 struct Host {
@@ -133,7 +136,10 @@ impl ChunkReader for Host {
     type T = BufReader<HostRead>;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(self.len), end: self.len }))
+        // arrow-rs reads page headers so (and the footer's last 8 bytes): a
+        // header that runs on is cut off at `MAX_HEADER`, not read to the end.
+        let end = self.len.min(start.saturating_add(MAX_HEADER));
+        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(end), end }))
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {

@@ -73,6 +73,19 @@ test("lists that claim elements that are not there are refused, not spun on", ()
   assert.ok(performance.now() - t < 1000, `${performance.now() - t} ms`);
 });
 
+test("a page header that runs on is cut off, not read to the end of the file", () => {
+  // A field of 100 MiB in the header, the file's next 128 MiB.
+  const b = parquet({ rows: 2, body: TWO, pad: Buffer.alloc(128 * MiB), header: (t) => t.head(100, 8).varint(100 * MiB) });
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  const e = thrown(() => r.readColumns([0]));
+  assert.equal(e.code, "DTA_CORRUPT", e.message);
+  assert.ok(read < 80 * MiB, `${read / MiB} MiB read`);
+});
+
 test("a well-formed file with an offset index reads", () => {
   assert.deepEqual([...pq.openParquet(parquet({ rows: 2, body: TWO, pageIndex: true })).readColumns([0])[0].values], [1, 2]);
 });

@@ -92,7 +92,7 @@ export const BROTLI = 4;
  * - `header(t)`: more page header fields; `footer(t)`: more footer fields;
  * - `kv`: key-value metadata; `rowGroup`: false for none;
  * - `offsetIndex`: bytes put after the page, each chunk's offset index;
- *   `pageIndex`: an offset index of the one page.
+ *   `pageIndex`: an offset index of the one page; `pad`: bytes after the page.
  */
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
@@ -142,7 +142,7 @@ export function parquet(o) {
   const meta = footer.end();
   const length = Buffer.alloc(4);
   length.writeUInt32LE(meta.length);
-  return Buffer.concat([Buffer.from("PAR1"), page, index, meta, length, Buffer.from("PAR1")]);
+  return Buffer.concat([Buffer.from("PAR1"), page, o.pad ?? Buffer.alloc(0), index, meta, length, Buffer.from("PAR1")]);
 }
 
 /** A field `id` holding a list of `k` lists, each claiming `n` booleans that are not there. */
