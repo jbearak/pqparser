@@ -7,9 +7,11 @@
 //! into flat buffers that `pq_directory` points at. What the columns mean
 //! (types, the dta profile, missing values) is decided in TypeScript.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::{BufReader, Read};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -26,6 +28,76 @@ use parquet::basic::{Compression, LogicalType, TimeUnit};
 use parquet::file::metadata::{FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
+
+/// The allocator, with a budget: a file can declare a page of 2 GiB, a
+/// dictionary of 500 million values or a list of a billion entries in a
+/// few bytes, and arrow-rs allocates what it declares (and inflates gzip
+/// and brotli pages whole) before it checks. Past the budget an allocation
+/// fails, which stops the module (a trap) instead of growing it to 4 GiB.
+struct Budget;
+
+/// Bytes allocated now, the most that may be, and the size of an allocation refused (0: none).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// The budget: `FLOOR` bytes, and `PER_BYTE` more per byte of the file.
+const FLOOR: usize = 256 << 20;
+const PER_BYTE: usize = 16;
+
+impl Budget {
+    fn fits(more: usize) -> bool {
+        let fits = LIVE.load(Relaxed).saturating_add(more) <= LIMIT.load(Relaxed);
+        if !fits {
+            REFUSED.store(more.max(1), Relaxed);
+        }
+        fits
+    }
+}
+
+unsafe impl GlobalAlloc for Budget {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !Budget::fits(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        let p = System.alloc(layout);
+        if !p.is_null() {
+            LIVE.fetch_add(layout.size(), Relaxed);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if !Budget::fits(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        let p = System.alloc_zeroed(layout);
+        if !p.is_null() {
+            LIVE.fetch_add(layout.size(), Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        System.dealloc(p, layout);
+        LIVE.fetch_sub(layout.size(), Relaxed);
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if size > layout.size() && !Budget::fits(size - layout.size()) {
+            return std::ptr::null_mut();
+        }
+        let q = System.realloc(p, layout, size);
+        if !q.is_null() {
+            LIVE.fetch_sub(layout.size(), Relaxed);
+            LIVE.fetch_add(size, Relaxed);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Budget = Budget;
 
 #[link(wasm_import_module = "env")]
 extern "C" {
@@ -58,6 +130,39 @@ impl Read for HostRead {
     }
 }
 
+/// The file from `start`, read through `inner`. arrow-rs reads only page
+/// headers so (the footer is read whole, by `load`); it also asks for one
+/// at a page it has read the header of, and then does not read. Before the
+/// first read, the bytes at `start` are checked to be a Thrift struct, as
+/// `thrift_struct` says.
+struct Checked {
+    inner: BufReader<HostRead>,
+    file: Host,
+    start: u64,
+    checked: bool,
+}
+
+impl Read for Checked {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.checked {
+            let left = self.file.len.saturating_sub(self.start);
+            let mut n = 4096;
+            loop {
+                let b = self.file.get_bytes(self.start, n.min(left) as usize).map_err(std::io::Error::other)?;
+                if thrift_struct(&b) {
+                    break;
+                }
+                if n >= left {
+                    return Err(std::io::Error::other(format!("the page header at byte {} is damaged", self.start)));
+                }
+                n = n.saturating_mul(4);
+            }
+            self.checked = true;
+        }
+        self.inner.read(buf)
+    }
+}
+
 impl Length for Host {
     fn len(&self) -> u64 {
         self.len
@@ -65,10 +170,11 @@ impl Length for Host {
 }
 
 impl ChunkReader for Host {
-    type T = BufReader<HostRead>;
+    type T = Checked;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(self.len), end: self.len }))
+        let inner = BufReader::with_capacity(64 << 10, HostRead { at: start.min(self.len), end: self.len });
+        Ok(Checked { inner, file: *self, start, checked: false })
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
@@ -190,6 +296,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
         let _ = RESULT.try_with(|r| r.try_borrow_mut().map(|mut r| *r = info.to_string().into_bytes()));
     }));
     let file = Host { len: len as u64 };
+    LIMIT.store(FLOOR.saturating_add((len as usize).saturating_mul(PER_BYTE)), Relaxed);
     match load(&file) {
         Ok(Loaded { meta, footer, ignored }) => {
             STATE.with(|s| {
@@ -224,28 +331,37 @@ struct Loaded {
 /// piece, gaps between them included.
 const MAX_INDEX_SPAN: i64 = 64 << 20;
 
-/// Whether the file has offset indexes, spanning at most `MAX_INDEX_SPAN` bytes.
+/// Whether the file has offset indexes, spanning at most `MAX_INDEX_SPAN`
+/// bytes, and at most that many in all (arrow-rs reads each chunk's from
+/// its own range, so ranges that overlap would be read many times).
 fn offset_indexes_fit(meta: &ParquetMetaData) -> bool {
-    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    let (mut lo, mut hi, mut all) = (i64::MAX, i64::MIN, 0i64);
     for c in meta.row_groups().iter().flat_map(|g| g.columns()) {
         if let (Some(at), Some(n)) = (c.offset_index_offset(), c.offset_index_length()) {
             lo = lo.min(at);
             hi = hi.max(at.saturating_add(i64::from(n)));
+            all = all.saturating_add(i64::from(n).max(0));
         }
     }
-    lo <= hi && hi.saturating_sub(lo) <= MAX_INDEX_SPAN
+    lo <= hi && hi.saturating_sub(lo) <= MAX_INDEX_SPAN && all <= MAX_INDEX_SPAN
 }
 
-/// The footer alone: the offset indexes are read after, by `with_offset_indexes`.
-fn footer_only(r: ParquetMetaDataReader) -> ParquetMetaDataReader {
-    r.with_column_index_policy(PageIndexPolicy::Skip).with_offset_index_policy(PageIndexPolicy::Skip)
+/// Whether each offset index is a Thrift struct (see `thrift_struct`).
+fn offset_indexes_parse(file: &Host, meta: &ParquetMetaData) -> bool {
+    meta.row_groups().iter().flat_map(|g| g.columns()).all(|c| match (c.offset_index_offset(), c.offset_index_length()) {
+        (Some(at), Some(n)) => match (u64::try_from(at), usize::try_from(n)) {
+            (Ok(at), Ok(n)) => file.get_bytes(at, n).is_ok_and(|b| thrift_struct(&b)),
+            _ => false,
+        },
+        _ => true,
+    })
 }
 
 /// The metadata with the offset indexes, when the file has them, they span
 /// at most `MAX_INDEX_SPAN` bytes, and they read. They only spare a read
 /// some pages, so without them a file reads the same.
 fn with_offset_indexes(file: &Host, meta: ParquetMetaData) -> ParquetMetaData {
-    if !offset_indexes_fit(&meta) {
+    if !offset_indexes_fit(&meta) || !offset_indexes_parse(file, &meta) {
         return meta;
     }
     let mut r = ParquetMetaDataReader::new_with_metadata(meta.clone())
@@ -275,14 +391,16 @@ fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
 
 /// The footer, and the offset indexes when there are any and they read.
 fn load(file: &Host) -> Result<Loaded, String> {
-    let e = match footer_only(ParquetMetaDataReader::new()).parse_and_finish(file) {
+    let mut footer = footer_bytes(file)?;
+    if !thrift_struct(&footer) {
+        return Err("the footer is damaged".into());
+    }
+    match ParquetMetaDataReader::decode_metadata(&footer) {
         Ok(meta) if !zero_dictionary_offset(&meta) && !unknown_logical(&meta) => {
             return Ok(Loaded { meta: true_rows(with_offset_indexes(file, meta)), footer: None, ignored: Vec::new() })
         }
-        Ok(_) => None,
-        Err(e) => Some(e.to_string()),
-    };
-    let mut footer = footer_bytes(file).map_err(|f| e.clone().unwrap_or(f))?;
+        _ => {}
+    }
     // arrow-rs refuses some footers other readers take; each is mended and
     // the footer read again.
     let mut ignored = Vec::new();
@@ -428,6 +546,7 @@ impl Thrift<'_> {
             1..=3 => self.at = self.at.checked_add(1)?,
             4..=6 => drop(self.varint()?),
             7 => self.at = self.at.checked_add(8)?,
+            13 => self.at = self.at.checked_add(16)?,
             8 => {
                 let n = usize::try_from(self.varint()?).ok()?;
                 self.at = self.at.checked_add(n)?;
@@ -459,6 +578,15 @@ impl Thrift<'_> {
         }
         (self.at <= self.b.len()).then_some(())
     }
+}
+
+/// Whether `b` starts with a whole Thrift struct (compact protocol). Footers,
+/// page headers and offset indexes are checked so before arrow-rs reads
+/// them: arrow-rs skips a list of booleans without reading it, so a list
+/// header of six bytes, claiming two billion of them, keeps it busy for
+/// seconds, and a few hundred such headers for hours.
+fn thrift_struct(b: &[u8]) -> bool {
+    Thrift { b, at: 0 }.skip(12, false, 0).is_some()
 }
 
 fn varint(out: &mut Vec<u8>, mut z: u64) {
@@ -691,6 +819,10 @@ fn drop_misfits(footer: &[u8], name: &str, e: &str) -> Option<Vec<u8>> {
         return Some(f);
     }
     let mut which = first(hi);
+    // Each put back reads the footer again: past a few dozen, all stay dropped.
+    if hi > 64 {
+        return fixed(&which);
+    }
     for j in (0..hi - 1).rev() {
         let fewer: Vec<usize> = which.iter().copied().filter(|&x| x != j).collect();
         if fixed(&fewer).is_some() {
@@ -1376,9 +1508,13 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
         state.meta.clone()
     };
     let descr = state.meta.file_metadata().schema_descr();
+    // Each root's first leaf, found in one pass.
+    let mut first_leaf = vec![None; roots.len()];
+    for l in (0..descr.num_columns()).rev() {
+        first_leaf[descr.get_column_root_idx(l)] = Some(l);
+    }
     let coded = |root: usize| {
-        let leaf = (0..descr.num_columns()).find(|&l| descr.get_column_root_idx(l) == root);
-        leaf.is_some_and(|l| state.meta.row_groups().iter().all(|g| g.column(l).dictionary_page_offset().is_some()))
+        first_leaf[root].is_some_and(|l| state.meta.row_groups().iter().all(|g| g.column(l).dictionary_page_offset().is_some()))
     };
     let fields: Vec<_> = plain
         .schema()
@@ -1442,6 +1578,12 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
                 }
             }
             at += batch.num_rows();
+        }
+        if at as u64 != count {
+            return Err(Fail(
+                -1.0,
+                format!("the file holds {at} of the {count} rows asked for: its pages hold fewer values than its footer says"),
+            ));
         }
         check_int96(state, fields, &names, &outs, ranges, count)?;
     }
@@ -1594,6 +1736,12 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
 #[no_mangle]
 pub extern "C" fn pq_directory() -> *const u32 {
     STATE.with(|s| s.borrow().as_ref().map_or(std::ptr::null(), |st| st.directory.as_ptr()))
+}
+
+/// The size of the allocation the budget refused, if one was (the module then stopped).
+#[no_mangle]
+pub extern "C" fn pq_refused() -> usize {
+    REFUSED.load(Relaxed)
 }
 
 /// Free the last read's buffers.

@@ -17,6 +17,7 @@ interface Exports {
   pq_read(fields: number, modes: number, n: number, ranges: number, r: number): number;
   pq_directory(): number;
   pq_read_end(): void;
+  pq_refused(): number;
 }
 
 let compiled: WebAssembly.Module | undefined;
@@ -74,8 +75,11 @@ export class Core {
       } catch {
         // The memory is as the trap left it.
       }
+      // An allocation past the module's budget (see src/lib.rs).
+      const refused = this.x.pq_refused() >>> 0;
+      if (refused) why = `the file needs more memory than it may have here (${refused} bytes more)`;
       this.stopped = why;
-      throw dtaError("DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
+      throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
     }
     if (this.failed !== undefined) throw dtaError("DTA_IO", "reading the file failed", this.failed);
     // -1: the file is damaged; -2: a column cannot be read as asked (src/lib.rs).

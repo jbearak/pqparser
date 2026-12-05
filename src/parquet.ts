@@ -369,7 +369,7 @@ function labelSet(v: unknown): ValueLabels | undefined {
     if (typeof code === "number") {
       if (!Number.isFinite(code) || (Number.isInteger(code) && Math.abs(code) > MAX_EXACT)) return undefined;
       key = code;
-    } else if (typeof code === "string" && code in MISSING) key = MISSING[code];
+    } else if (typeof code === "string" && Object.hasOwn(MISSING, code)) key = MISSING[code];
     else return undefined;
     if (map.has(key as number)) return undefined;
     map.set(key as number, text);
@@ -781,8 +781,9 @@ export class ParquetReader implements TableReader {
     }
     // Each position asked for gets its column; a variable asked for again gets a copy.
     const given = new Set<number>();
+    const position = new Map(distinct.map((k, j) => [k, j]));
     return idx.map((k) => {
-      const col = out[distinct.indexOf(k)];
+      const col = out[position.get(k)!];
       if (!given.has(k)) {
         given.add(k);
         return col;

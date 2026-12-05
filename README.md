@@ -147,6 +147,22 @@ file, `DTA_IO` when the file system fails), never a crash: a panic in
 the module stops only that reader's instance of it, and later calls on
 that reader say so.
 
+A file cannot make the reader take memory or time out of proportion to
+its size:
+
+- The module may hold 256 MiB, and 16 bytes more per byte of the file. A
+  page, dictionary or list that claims more (arrow-rs allocates what a
+  page header claims, and inflates a gzip or brotli page whole, before it
+  checks), or a read that needs more, stops the reader with
+  `DTA_TOO_LARGE`. table-viewer reads in blocks far below it.
+- The footer, each page header and each offset index are checked to be
+  well-formed Thrift before arrow-rs reads them. arrow-rs skips a list of
+  booleans without reading it, so a few bytes claiming billions of them
+  would keep it busy for hours.
+- Offset indexes are left out when they add up to more than 64 MiB.
+- Pages that hold fewer values than the footer says are an error, not
+  rows of zeros.
+
 ## Build and test
 
 Needs Rust 1.88 or later with the `wasm32-unknown-unknown` target, a
@@ -177,6 +193,10 @@ The tests (node:test, `test/`):
 - `api.test.mjs`: options, error codes and classes, brotli, missing values.
 - `damaged.test.mjs`: truncated files, garbage, cut footers, and a
   thousand files with bytes changed.
+- `crafted.test.mjs`: files written byte by byte (`craft.mjs`) to make
+  the reader allocate, spin or scan without bound: pages and dictionaries
+  that claim gigabytes, gzip and brotli bombs, phantom lists of booleans,
+  shared offset indexes, short pages, and very wide schemas.
 - `corpus.test.mjs`: Apache's parquet-testing corpus (70 files, see
   `test/fixtures/parquet-testing/README.md`) against what pyarrow reads
   from it (`scripts/expected.py`), with the exceptions listed in the test.
