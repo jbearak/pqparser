@@ -7,9 +7,11 @@
 //! into flat buffers that `pq_directory` points at. What the columns mean
 //! (types, the dta profile, missing values) is decided in TypeScript.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::{BufReader, Read};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -27,11 +29,77 @@ use parquet::file::metadata::{FileMetaData, PageIndexPolicy, ParquetMetaData, Pa
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 
+/// The allocator, with a budget: a file can declare a page of 2 GiB, a
+/// dictionary of 500 million values or a list of a billion entries in a
+/// few bytes, and arrow-rs allocates what it declares (and inflates gzip
+/// and brotli pages whole) before it checks. Past the budget an allocation
+/// fails, which stops the module (a trap) instead of growing it to 4 GiB.
+struct Budget;
+
+/// Bytes allocated now, the most that may be, and the size of an allocation refused (0: none).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// The budget: `FLOOR` bytes, and `PER_BYTE` more per byte of the file, up
+/// to `CEILING` (JavaScript reads the module's pointers as signed).
+const FLOOR: usize = 256 << 20;
+const PER_BYTE: usize = 16;
+const CEILING: usize = 1 << 31;
+
+impl Budget {
+    fn fits(more: usize) -> bool {
+        let fits = LIVE.load(Relaxed).saturating_add(more) <= LIMIT.load(Relaxed);
+        if !fits {
+            REFUSED.store(more.max(1), Relaxed);
+        }
+        fits
+    }
+}
+
+unsafe impl GlobalAlloc for Budget {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !Budget::fits(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        let p = System.alloc(layout);
+        if !p.is_null() {
+            LIVE.fetch_add(layout.size(), Relaxed);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if !Budget::fits(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        let p = System.alloc_zeroed(layout);
+        if !p.is_null() {
+            LIVE.fetch_add(layout.size(), Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        System.dealloc(p, layout);
+        LIVE.fetch_sub(layout.size(), Relaxed);
+    }
+
+    // `realloc` is GlobalAlloc's: a new block, the old copied and freed, so
+    // both count while both are held.
+}
+
+#[global_allocator]
+static ALLOCATOR: Budget = Budget;
+
 #[link(wasm_import_module = "env")]
 extern "C" {
     /// Copy `len` bytes of the file from `offset` to `ptr`; 0 on success.
     fn host_read(ptr: *mut u8, len: usize, offset: f64) -> i32;
 }
+
+/// The most bytes a page header may take.
+const MAX_HEADER: u64 = 64 << 20;
 
 /// The file, read through JavaScript.
 #[derive(Clone, Copy)]
@@ -68,7 +136,10 @@ impl ChunkReader for Host {
     type T = BufReader<HostRead>;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(self.len), end: self.len }))
+        // arrow-rs reads page headers so (and the footer's last 8 bytes): a
+        // header that runs on is cut off at `MAX_HEADER`, not read to the end.
+        let end = self.len.min(start.saturating_add(MAX_HEADER));
+        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(end), end }))
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
@@ -190,6 +261,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
         let _ = RESULT.try_with(|r| r.try_borrow_mut().map(|mut r| *r = info.to_string().into_bytes()));
     }));
     let file = Host { len: len as u64 };
+    LIMIT.store(FLOOR.saturating_add((len as usize).saturating_mul(PER_BYTE)).min(CEILING), Relaxed);
     match load(&file) {
         Ok(Loaded { meta, footer, ignored }) => {
             STATE.with(|s| {
@@ -224,16 +296,19 @@ struct Loaded {
 /// piece, gaps between them included.
 const MAX_INDEX_SPAN: i64 = 64 << 20;
 
-/// Whether the file has offset indexes, spanning at most `MAX_INDEX_SPAN` bytes.
+/// Whether the file has offset indexes, spanning at most `MAX_INDEX_SPAN`
+/// bytes, and at most that many in all (arrow-rs reads each chunk's from
+/// its own range, so ranges that overlap would be read many times).
 fn offset_indexes_fit(meta: &ParquetMetaData) -> bool {
-    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    let (mut lo, mut hi, mut all) = (i64::MAX, i64::MIN, 0i64);
     for c in meta.row_groups().iter().flat_map(|g| g.columns()) {
         if let (Some(at), Some(n)) = (c.offset_index_offset(), c.offset_index_length()) {
             lo = lo.min(at);
             hi = hi.max(at.saturating_add(i64::from(n)));
+            all = all.saturating_add(i64::from(n).max(0));
         }
     }
-    lo <= hi && hi.saturating_sub(lo) <= MAX_INDEX_SPAN
+    lo <= hi && hi.saturating_sub(lo) <= MAX_INDEX_SPAN && all <= MAX_INDEX_SPAN
 }
 
 /// The footer alone: the offset indexes are read after, by `with_offset_indexes`.
@@ -691,6 +766,10 @@ fn drop_misfits(footer: &[u8], name: &str, e: &str) -> Option<Vec<u8>> {
         return Some(f);
     }
     let mut which = first(hi);
+    // Each put back reads the footer again: past a few dozen, all stay dropped.
+    if hi > 64 {
+        return fixed(&which);
+    }
     for j in (0..hi - 1).rev() {
         let fewer: Vec<usize> = which.iter().copied().filter(|&x| x != j).collect();
         if fixed(&fewer).is_some() {
@@ -1376,9 +1455,13 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
         state.meta.clone()
     };
     let descr = state.meta.file_metadata().schema_descr();
+    // Each root's first leaf, found in one pass.
+    let mut first_leaf = vec![None; roots.len()];
+    for l in (0..descr.num_columns()).rev() {
+        first_leaf[descr.get_column_root_idx(l)] = Some(l);
+    }
     let coded = |root: usize| {
-        let leaf = (0..descr.num_columns()).find(|&l| descr.get_column_root_idx(l) == root);
-        leaf.is_some_and(|l| state.meta.row_groups().iter().all(|g| g.column(l).dictionary_page_offset().is_some()))
+        first_leaf[root].is_some_and(|l| state.meta.row_groups().iter().all(|g| g.column(l).dictionary_page_offset().is_some()))
     };
     let fields: Vec<_> = plain
         .schema()
@@ -1442,6 +1525,12 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
                 }
             }
             at += batch.num_rows();
+        }
+        if at as u64 != count {
+            return Err(Fail(
+                -1.0,
+                format!("the file holds {at} of the {count} rows asked for: its pages hold fewer values than its footer says"),
+            ));
         }
         check_int96(state, fields, &names, &outs, ranges, count)?;
     }
@@ -1594,6 +1683,12 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
 #[no_mangle]
 pub extern "C" fn pq_directory() -> *const u32 {
     STATE.with(|s| s.borrow().as_ref().map_or(std::ptr::null(), |st| st.directory.as_ptr()))
+}
+
+/// The size of the allocation the budget refused, if one was (the module then stopped).
+#[no_mangle]
+pub extern "C" fn pq_refused() -> usize {
+    REFUSED.swap(0, Relaxed)
 }
 
 /// Free the last read's buffers.

@@ -17,6 +17,7 @@ interface Exports {
   pq_read(fields: number, modes: number, n: number, ranges: number, r: number): number;
   pq_directory(): number;
   pq_read_end(): void;
+  pq_refused(): number;
 }
 
 let compiled: WebAssembly.Module | undefined;
@@ -45,7 +46,7 @@ export class Core {
       env: {
         host_read: (ptr: number, len: number, offset: number): number => {
           try {
-            read(new Uint8Array(this.x.memory.buffer, ptr, len), offset);
+            read(new Uint8Array(this.x.memory.buffer, ptr >>> 0, len >>> 0), offset);
             return 0;
           } catch (e) {
             this.failed = e;
@@ -57,8 +58,12 @@ export class Core {
     this.x = new WebAssembly.Instance(wasmModule(), imports).exports as unknown as Exports;
   }
 
-  /** Call `f`; -1 is the module's error (its message is the result), a trap stops the instance. */
-  call(f: (x: Exports) => number): number {
+  /**
+   * Call `f`; -1 is the module's error (its message is the result), a trap
+   * stops the instance. A `pointer` comes back unsigned (wasm32's pointers
+   * reach JavaScript as signed i32s).
+   */
+  call(f: (x: Exports) => number, pointer = false): number {
     if (this.stopped) throw dtaError("DTA_CORRUPT", `the reader stopped earlier: ${this.stopped}`);
     this.failed = undefined;
     let r: number;
@@ -74,13 +79,19 @@ export class Core {
       } catch {
         // The memory is as the trap left it.
       }
+      // An allocation past the module's budget (see src/lib.rs).
+      const refused = this.x.pq_refused() >>> 0;
+      if (refused) why = `the file needs more memory than it may have here (${refused} bytes more)`;
       this.stopped = why;
-      throw dtaError("DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
+      throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
     }
+    // An allocation the budget refused, which the module took as an error.
+    const refused = this.x.pq_refused() >>> 0;
     if (this.failed !== undefined) throw dtaError("DTA_IO", "reading the file failed", this.failed);
+    if (pointer) return r >>> 0;
     // -1: the file is damaged; -2: a column cannot be read as asked (src/lib.rs).
     if (r === -2) throw dtaError("DTA_INVALID", this.text(), undefined, TypeError);
-    if (r < 0) throw dtaError("DTA_CORRUPT", this.text());
+    if (r < 0) throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", this.text());
     return r;
   }
 
@@ -91,22 +102,22 @@ export class Core {
 
   /** The module's last result as bytes, copied out. */
   bytes(): Uint8Array {
-    return this.view(this.x.pq_result(), this.x.pq_result_len()).slice();
+    return this.view(this.x.pq_result() >>> 0, this.x.pq_result_len() >>> 0).slice();
   }
 
   view(ptr: number, len: number): Uint8Array {
-    return new Uint8Array(this.x.memory.buffer, ptr, len);
+    return new Uint8Array(this.x.memory.buffer, ptr >>> 0, len);
   }
 
   /** `n` values of type `T` at `ptr`, viewed in place. */
   typed<T>(Kind: { new (b: ArrayBuffer, at: number, n: number): T }, ptr: number, n: number): T {
-    return new Kind(this.x.memory.buffer as ArrayBuffer, ptr, n);
+    return new Kind(this.x.memory.buffer as ArrayBuffer, ptr >>> 0, n);
   }
 
   /** Copy `bytes` into the module, call `f` with where they are, and free them. */
   with<T>(bytes: Uint8Array[], f: (ptrs: number[]) => T): T {
     const ptrs = bytes.map((b) => {
-      const p = this.call((x) => x.pq_alloc(Math.max(1, b.length)));
+      const p = this.call((x) => x.pq_alloc(Math.max(1, b.length)), true);
       this.view(p, b.length).set(b);
       return p;
     });

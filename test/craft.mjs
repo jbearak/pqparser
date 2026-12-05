@@ -1,0 +1,164 @@
+// Parquet files written byte by byte, for tests that need a footer or a
+// page no writer makes: a Thrift compact protocol writer, and a file of
+// one row group whose column chunks all point at one page.
+
+/** Thrift compact protocol, written field by field. */
+export class Thrift {
+  constructor() {
+    this.b = [];
+    this.last = [0];
+  }
+  byte(x) {
+    this.b.push(x & 255);
+    return this;
+  }
+  varint(v) {
+    v = BigInt(v);
+    do {
+      const x = Number(v & 127n);
+      v >>= 7n;
+      this.byte(v ? x | 128 : x);
+    } while (v);
+    return this;
+  }
+  zigzag(v) {
+    v = BigInt(v);
+    return this.varint(v >= 0n ? v * 2n : -v * 2n - 1n);
+  }
+  head(id, type) {
+    const d = id - this.last[this.last.length - 1];
+    if (d > 0 && d < 16) this.byte((d << 4) | type);
+    else this.byte(type).zigzag(id);
+    this.last[this.last.length - 1] = id;
+    return this;
+  }
+  i32(id, v) {
+    return this.head(id, 5).zigzag(v);
+  }
+  i64(id, v) {
+    return this.head(id, 6).zigzag(v);
+  }
+  binary(id, s) {
+    this.head(id, 8);
+    return this.bytes(s);
+  }
+  bytes(s) {
+    const u = Buffer.from(s);
+    this.varint(u.length);
+    for (const x of u) this.byte(x);
+    return this;
+  }
+  struct(id, f) {
+    this.head(id, 12);
+    return this.inner(f);
+  }
+  /** A struct's fields, and its stop. */
+  inner(f) {
+    this.last.push(0);
+    f(this);
+    this.last.pop();
+    return this.byte(0);
+  }
+  /** A list header: `n` elements of `type`. */
+  listHead(n, type) {
+    return n < 15 ? this.byte((n << 4) | type) : this.byte(0xf0 | type).varint(n);
+  }
+  list(id, type, items, f) {
+    this.head(id, 9).listHead(items.length, type);
+    for (const it of items) f(this, it);
+    return this;
+  }
+  end() {
+    this.byte(0);
+    return Buffer.from(this.b);
+  }
+}
+
+/** Physical types and codecs, as Parquet numbers them. */
+export const INT32 = 1;
+export const BYTE_ARRAY = 6;
+export const SNAPPY = 1;
+export const GZIP = 2;
+export const BROTLI = 4;
+
+/**
+ * A Parquet file: one row group of `rows` rows, its column chunks all one
+ * page (`body` after a page header). Options:
+ * - `schema`: the leaves, as { name, type, rep (0 required, 1 optional), ct (converted type), uuid };
+ *   default one REQUIRED INT32 `x`;
+ * - `type`: every chunk's physical type; `codec`;
+ * - `dictionary`: the page is a dictionary page of `values` values;
+ * - `uncompressed`, `values`: the page header's sizes and value count;
+ * - `header(t)`: more page header fields; `footer(t)`: more footer fields;
+ * - `kv`: key-value metadata; `rowGroup`: false for none;
+ * - `offsetIndex`: bytes put after the page, each chunk's offset index;
+ *   `pageIndex`: an offset index of the one page; `pad`: bytes after the page.
+ */
+export function parquet(o) {
+  const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
+  const rows = o.rows ?? 1;
+  const header = new Thrift()
+    .i32(1, o.dictionary ? 2 : 0)
+    .i32(2, o.uncompressed ?? o.body.length)
+    .i32(3, o.body.length);
+  if (o.dictionary) header.struct(7, (t) => t.i32(1, o.values ?? rows).i32(2, 0));
+  else header.struct(5, (t) => t.i32(1, o.values ?? rows).i32(2, 0).i32(3, 3).i32(4, 3));
+  o.header?.(header);
+  const page = Buffer.concat([header.end(), o.body]);
+  const index = o.pageIndex ? new Thrift().list(1, 12, [0], (t) => t.inner((t) => t.i64(1, 4).i32(2, page.length).i64(3, 0))).end() : (o.offsetIndex ?? Buffer.alloc(0));
+  const footer = new Thrift()
+    .i32(1, 1)
+    .list(2, 12, [{ name: "schema", n: leaves.length }, ...leaves], (t, e) =>
+      t.inner((t) => {
+        if (e.type !== undefined) t.i32(1, e.type);
+        if (e.rep !== undefined) t.i32(3, e.rep);
+        t.binary(4, e.name);
+        if (e.n !== undefined) t.i32(5, e.n);
+        if (e.ct !== undefined) t.i32(6, e.ct);
+        if (e.uuid) t.struct(10, (t) => t.struct(14, () => {}));
+      }),
+    )
+    .i64(3, rows)
+    .list(4, 12, o.rowGroup === false ? [] : [0], (t) =>
+      t.inner((t) => {
+        t.list(1, 12, leaves, (t, leaf) =>
+          t.inner((t) => {
+            t.i64(2, 4).struct(3, (t) => {
+              t.i32(1, o.type ?? leaf.type ?? INT32);
+              t.list(2, 5, [0, 3], (t, e) => t.zigzag(e));
+              t.list(3, 8, [leaf.name], (t, s) => t.bytes(s));
+              t.i32(4, o.codec ?? 0).i64(5, rows).i64(6, page.length).i64(7, page.length);
+              t.i64(9, 4);
+              if (o.dictionary) t.i64(11, 4);
+            });
+            if (index.length) t.i64(4, 4 + page.length).i32(5, index.length);
+          }),
+        );
+        t.i64(2, page.length).i64(3, rows);
+      }),
+    );
+  if (o.kv) footer.list(5, 12, o.kv, (t, [k, v]) => t.inner((t) => t.binary(1, k).binary(2, v)));
+  o.footer?.(footer);
+  const meta = footer.end();
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(meta.length);
+  return Buffer.concat([Buffer.from("PAR1"), page, o.pad ?? Buffer.alloc(0), index, meta, length, Buffer.from("PAR1")]);
+}
+
+/** A field `id` holding a list of `k` lists, each claiming `n` booleans that are not there. */
+export function boolLists(t, id, k, n) {
+  t.head(id, 9).listHead(k, 9);
+  for (let i = 0; i < k; i++) t.listHead(n, 1);
+}
+
+/**
+ * A field `id` holding a list of booleans whose bytes are themselves `k`
+ * fields, each a list claiming `n` booleans: a reader that reads a byte a
+ * boolean sees the first list; arrow-rs, which reads none, sees all of them.
+ */
+export function hiddenBoolLists(t, id, k, n) {
+  const inner = new Thrift();
+  for (let i = 0; i < k; i++) inner.byte(0x19).listHead(n, 1);
+  t.head(id, 9).listHead(inner.b.length, 1);
+  for (const x of inner.b) t.byte(x);
+}

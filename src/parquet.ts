@@ -369,7 +369,7 @@ function labelSet(v: unknown): ValueLabels | undefined {
     if (typeof code === "number") {
       if (!Number.isFinite(code) || (Number.isInteger(code) && Math.abs(code) > MAX_EXACT)) return undefined;
       key = code;
-    } else if (typeof code === "string" && code in MISSING) key = MISSING[code];
+    } else if (typeof code === "string" && Object.hasOwn(MISSING, code)) key = MISSING[code];
     else return undefined;
     if (map.has(key as number)) return undefined;
     map.set(key as number, text);
@@ -772,7 +772,7 @@ export class ParquetReader implements TableReader {
       core.with([new Uint8Array(fields.buffer), modes, new Uint8Array(Float64Array.from(part).buffer)], ([f, m, r]) => {
         try {
           core.call((x) => x.pq_read(f, m, distinct.length, r, part.length / 2));
-          const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory()), 11 * distinct.length).slice();
+          const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory(), true), 11 * distinct.length).slice();
           vars.forEach((v, j) => place(core, out[j], dir.subarray(11 * j, 11 * j + 11), at, n, v, levels[j], rowOf));
         } finally {
           core.readEnd();
@@ -781,8 +781,9 @@ export class ParquetReader implements TableReader {
     }
     // Each position asked for gets its column; a variable asked for again gets a copy.
     const given = new Set<number>();
+    const position = new Map(distinct.map((k, j) => [k, j]));
     return idx.map((k) => {
-      const col = out[distinct.indexOf(k)];
+      const col = out[position.get(k)!];
       if (!given.has(k)) {
         given.add(k);
         return col;
