@@ -12,7 +12,7 @@ npm: each version is a tarball attached to its
 [GitHub release](https://github.com/jbearak/pqparser/releases), which
 npm installs from the URL:
 
-    npm install https://github.com/jbearak/pqparser/releases/download/v0.0.3/pqparser-0.0.3.tgz
+    npm install https://github.com/jbearak/pqparser/releases/download/v0.0.4/pqparser-0.0.4.tgz
 
 ## Use
 
