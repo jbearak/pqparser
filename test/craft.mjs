@@ -91,7 +91,8 @@ export const BROTLI = 4;
  * - `uncompressed`, `values`: the page header's sizes and value count;
  * - `header(t)`: more page header fields; `footer(t)`: more footer fields;
  * - `kv`: key-value metadata; `rowGroup`: false for none;
- * - `offsetIndex`: bytes put after the page, each chunk's offset index.
+ * - `offsetIndex`: bytes put after the page, each chunk's offset index;
+ *   `pageIndex`: an offset index of the one page.
  */
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
@@ -104,7 +105,7 @@ export function parquet(o) {
   else header.struct(5, (t) => t.i32(1, o.values ?? rows).i32(2, 0).i32(3, 3).i32(4, 3));
   o.header?.(header);
   const page = Buffer.concat([header.end(), o.body]);
-  const index = o.offsetIndex ?? Buffer.alloc(0);
+  const index = o.pageIndex ? new Thrift().list(1, 12, [0], (t) => t.inner((t) => t.i64(1, 4).i32(2, page.length).i64(3, 0))).end() : (o.offsetIndex ?? Buffer.alloc(0));
   const footer = new Thrift()
     .i32(1, 1)
     .list(2, 12, [{ name: "schema", n: leaves.length }, ...leaves], (t, e) =>
@@ -130,7 +131,7 @@ export function parquet(o) {
               t.i64(9, 4);
               if (o.dictionary) t.i64(11, 4);
             });
-            if (o.offsetIndex) t.i64(4, 4 + page.length).i32(5, index.length);
+            if (index.length) t.i64(4, 4 + page.length).i32(5, index.length);
           }),
         );
         t.i64(2, page.length).i64(3, rows);
@@ -148,4 +149,16 @@ export function parquet(o) {
 export function boolLists(t, id, k, n) {
   t.head(id, 9).listHead(k, 9);
   for (let i = 0; i < k; i++) t.listHead(n, 1);
+}
+
+/**
+ * A field `id` holding a list of booleans whose bytes are themselves `k`
+ * fields, each a list claiming `n` booleans: a reader that reads a byte a
+ * boolean sees the first list; arrow-rs, which reads none, sees all of them.
+ */
+export function hiddenBoolLists(t, id, k, n) {
+  const inner = new Thrift();
+  for (let i = 0; i < k; i++) inner.byte(0x19).listHead(n, 1);
+  t.head(id, 9).listHead(inner.b.length, 1);
+  for (const x of inner.b) t.byte(x);
 }

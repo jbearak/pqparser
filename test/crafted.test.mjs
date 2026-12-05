@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
-import { BROTLI, BYTE_ARRAY, GZIP, INT32, SNAPPY, Thrift, boolLists, parquet } from "./craft.mjs";
+import { BROTLI, BYTE_ARRAY, GZIP, INT32, SNAPPY, Thrift, boolLists, hiddenBoolLists, parquet } from "./craft.mjs";
 import { pq } from "./helpers.mjs";
 
 /** What `f` throws. */
@@ -62,6 +62,16 @@ test("lists of booleans that are not there: the footer and page headers are refu
   assert.equal(e.code, "DTA_CORRUPT", e.message);
   const r = pq.openParquet(parquet({ rows: 2, body: TWO, header: (t) => boolLists(t, 100, 2, 2 ** 28) }));
   assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+  // The same in a page that an offset index points at: arrow-rs reads it whole.
+  const indexed = pq.openParquet(parquet({ rows: 2, body: TWO, pageIndex: true, header: (t) => boolLists(t, 100, 2, 2 ** 28) }));
+  assert.equal(thrown(() => indexed.readColumns([0])).code, "DTA_CORRUPT");
+  // Lists hidden in the bytes of a list of booleans.
+  const hidden = parquet({ rows: 2, body: TWO, footer: (t) => hiddenBoolLists(t, 100, 2, 2 ** 28) });
+  assert.equal(thrown(() => pq.openParquet(hidden)).code, "DTA_CORRUPT");
+});
+
+test("a well-formed file with an offset index reads", () => {
+  assert.deepEqual([...pq.openParquet(parquet({ rows: 2, body: TWO, pageIndex: true })).readColumns([0])[0].values], [1, 2]);
 });
 
 test("an offset index shared by every column chunk is left out, not decoded once per chunk", () => {

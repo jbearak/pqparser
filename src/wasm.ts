@@ -81,10 +81,12 @@ export class Core {
       this.stopped = why;
       throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
     }
+    // An allocation the budget refused, which the module took as an error.
+    const refused = this.x.pq_refused() >>> 0;
     if (this.failed !== undefined) throw dtaError("DTA_IO", "reading the file failed", this.failed);
     // -1: the file is damaged; -2: a column cannot be read as asked (src/lib.rs).
     if (r === -2) throw dtaError("DTA_INVALID", this.text(), undefined, TypeError);
-    if (r < 0) throw dtaError("DTA_CORRUPT", this.text());
+    if (r < 0) throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", this.text());
     return r;
   }
 
