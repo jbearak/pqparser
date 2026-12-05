@@ -129,12 +129,23 @@ test("many columns of one name whose annotations do not fit: mended in a few rea
 });
 
 test("reading many columns does not look each one up in a list", () => {
-  const leaves = Array.from({ length: 200000 }, (_, k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
+  // Counted, not timed: Node 24's garbage collector makes a read of
+  // hundreds of thousands of columns slow either way.
+  const leaves = Array.from({ length: 5000 }, (_, k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
   const r = pq.openParquet(parquet({ rows: 1, schema: leaves, body: Buffer.alloc(4) }));
-  const all = leaves.map((_, k) => k);
-  const t = performance.now();
-  assert.equal(r.readColumns(all).length, 200000);
-  assert.ok(performance.now() - t < 4000, `${performance.now() - t} ms`);
+  const indexOf = Array.prototype.indexOf;
+  let scanned = 0;
+  Array.prototype.indexOf = function (...args) {
+    scanned += this.length;
+    return indexOf.apply(this, args);
+  };
+  try {
+    assert.equal(r.readColumns(leaves.map((_, k) => k)).length, 5000);
+  } finally {
+    Array.prototype.indexOf = indexOf;
+  }
+  // 12.5 million when each column was looked up in the list of them.
+  assert.ok(scanned < 50000, `${scanned} elements scanned`);
 });
 
 test("a value label code named like an Object method is not a missing value", () => {
