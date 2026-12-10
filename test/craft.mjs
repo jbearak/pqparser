@@ -96,7 +96,8 @@ export const BROTLI = 4;
  * - `shared`: every chunk of every row group points at one page;
  * - `offsetIndex`: bytes put after the pages, each chunk's offset index;
  *   `pageIndex`: each chunk an offset index of its page; `pad`: bytes after the pages;
- * - `after`: more pages (headers and bodies) after the first, in the chunk.
+ * - `after`: more pages (headers and bodies) after the first, in the chunk;
+ * - `chunk(k)`: the `k`th chunk's `start` and `size`, where given.
  */
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
@@ -139,12 +140,13 @@ export function parquet(o) {
       t.inner((t) => {
         t.list(1, 12, leaves, (t, leaf) =>
           t.inner((t) => {
-            const start = at(k);
+            const start = o.chunk?.(k)?.start ?? at(k);
+            const size = o.chunk?.(k)?.size ?? page.length;
             t.i64(2, start).struct(3, (t) => {
               t.i32(1, o.type ?? leaf.type ?? INT32);
               t.list(2, 5, [0, 3], (t, e) => t.zigzag(e));
               t.list(3, 8, [leaf.name], (t, s) => t.bytes(s));
-              t.i32(4, o.codec ?? 0).i64(5, rows).i64(6, page.length).i64(7, page.length);
+              t.i32(4, o.codec ?? 0).i64(5, rows).i64(6, page.length).i64(7, size);
               t.i64(9, start);
               if (o.dictionary) t.i64(11, start);
               o.chunkMeta?.(t);

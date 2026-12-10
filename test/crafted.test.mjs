@@ -431,6 +431,46 @@ test("a dictionary page after a data page is refused, not read one way whole and
   assert.deepEqual(one.readColumns([0], { start: 8, count: 8 })[0].values, ["a", "b", "a", "b", "a", "b", "a", "b"]);
 });
 
+test("an empty column chunk inside another does not hide that one's pages from the header checks", () => {
+  // y's chunk is empty and starts inside x's: x's second page, a V2 page
+  // of 10 values saying it holds 5 rows, was looked up as y's and passed.
+  const ints = (a) => Buffer.from(Int32Array.from(a).buffer);
+  const v2 = (t, values, rows) => t.struct(8, (t) => t.i32(1, values).i32(2, 0).i32(3, rows).i32(4, 0).i32(5, 0).i32(6, 0).head(7, 2));
+  const second = ints(Array.from({ length: 10 }, (_, i) => 200 + i));
+  const head = new Thrift().i32(1, 3).i32(2, second.length).i32(3, second.length);
+  v2(head, 10, 5);
+  const schema = [
+    { name: "x", type: INT32, rep: 0 },
+    { name: "y", type: INT32, rep: 0 },
+  ];
+  const f = parquet({ rows: 20, schema, body: ints(Array.from({ length: 10 }, (_, i) => 100 + i)), typeWire: 6, header: (t) => v2(t, 10, 10), after: Buffer.concat([head.end(), second]), chunk: (k) => (k === 1 ? { start: 5, size: 0 } : undefined) });
+  const r = pq.openParquet(f);
+  for (const range of [undefined, { start: 5, count: 10 }]) assert.equal(thrown(() => r.readColumns([0], range)).code, "DTA_CORRUPT");
+});
+
+test("page headers longer than the window are checked without reading them again whole", () => {
+  // 300 pages, each header holding 70 KB that arrow-rs skips. Checking each
+  // header read 256 KiB of the file for it: 7 times the file for a whole
+  // read and a window, and a 119 MB file of such pages was DTA_TOO_LARGE.
+  const n = 300;
+  const pad = Buffer.alloc(70_000, 120);
+  const page = (v) => {
+    const h = new Thrift().i32(1, 0).i32(2, 4).i32(3, 4);
+    h.struct(5, (t) => t.i32(1, 1).i32(2, 0).i32(3, 3).i32(4, 3)).binary(20, pad);
+    return Buffer.concat([h.end(), Buffer.from(Int32Array.of(v).buffer)]);
+  };
+  const b = parquet({ rows: n, values: 1, body: Buffer.alloc(4), header: (t) => t.binary(20, pad), after: Buffer.concat(Array.from({ length: n - 1 }, (_, i) => page(i + 1))) });
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  read = 0;
+  assert.deepEqual(r.readRows(n - 1, 1), [[n - 1]]);
+  assert.ok(read < 1.25 * b.length, `${read} bytes read of a file of ${b.length}`);
+  assert.deepEqual([...r.readColumns([0])[0].values.slice(-2)], [n - 2, n - 1]);
+});
+
 test("a read of more rows than JavaScript can hold is DTA_TOO_LARGE, not a bare RangeError", () => {
   // Text columns come back in an Array, which holds at most 2^32 - 1.
   const r = pq.openParquet(parquet({ rows: 2 ** 31 - 1, groups: 3, body: Buffer.alloc(4), values: 1, schema: [{ name: "s", type: BYTE_ARRAY, rep: 0 }] }));

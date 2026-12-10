@@ -322,6 +322,11 @@ fn walked_chunks(meta: &ParquetMetaData) -> Vec<Walk> {
             let indexed = index.is_some_and(|x| x.offset_index(g, c).is_some());
             let (Some((start, end)), false, false) = (chunk_range(chunk), indexed, descr.column(c).max_rep_level() > 0) else { continue };
             let (start, end) = (start as u64, end as u64);
+            // An empty chunk, which may lie inside another (`check_layout`
+            // passes it), would hide that one's pages from the lookup.
+            if start == end {
+                continue;
+            }
             chunks.push(Walk { start, end, last: u64::MAX, body: u64::MAX, next: start, data: false });
         }
     }
@@ -385,15 +390,11 @@ fn header_at(len: u64, at: u64, most: u64) -> parquet::errors::Result<Option<Pag
     let mut need = 1u64;
     loop {
         if need > WINDOW {
-            let mut b = vec![0u8; need.min(most) as usize];
-            if unsafe { host_read(b.as_mut_ptr(), b.len(), at as f64) } != 0 {
-                return Err(failed());
-            }
-            match page_header(&b) {
-                None if (b.len() as u64) < most => need *= 4,
-                h => return Ok(h),
-            }
-            continue;
+            // Longer than a window (statistics of tens of KiB): read field
+            // by field, past the bytes of strings, in small parts.
+            let mut b = HeaderBytes { start: at, size: most as usize, from: 0, held: Vec::new(), failed: false };
+            let h = page_header(&mut b);
+            return if b.failed { Err(failed()) } else { Ok(h) };
         }
         let (h, have) = WINDOW_CACHE.with(|w| {
             let mut w = w.borrow_mut();
@@ -416,6 +417,40 @@ fn header_at(len: u64, at: u64, most: u64) -> parquet::errors::Result<Option<Pag
             return Ok(h);
         }
         need = (have * 4).max(WINDOW_MIN);
+    }
+}
+
+/// A page header's `size` bytes from `start` in the file, read in parts of
+/// `HEADER_PART` bytes as `Thrift` asks for them: the bytes it skips are
+/// not read.
+struct HeaderBytes {
+    start: u64,
+    size: usize,
+    from: usize,
+    held: Vec<u8>,
+    failed: bool,
+}
+
+const HEADER_PART: usize = 256;
+
+impl ThriftBytes for &mut HeaderBytes {
+    fn byte_at(&mut self, at: usize) -> Option<u8> {
+        if at >= self.size || self.failed {
+            return None;
+        }
+        if !(self.from..self.from + self.held.len()).contains(&at) {
+            self.held.resize(HEADER_PART.min(self.size - at), 0);
+            if unsafe { host_read(self.held.as_mut_ptr(), self.held.len(), (self.start + at as u64) as f64) } != 0 {
+                self.failed = true;
+                return None;
+            }
+            self.from = at;
+        }
+        Some(self.held[at - self.from])
+    }
+
+    fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -497,7 +532,7 @@ struct PageHeader {
     rows: Option<i32>,
 }
 
-fn page_header(b: &[u8]) -> Option<PageHeader> {
+fn page_header<B: ThriftBytes>(b: B) -> Option<PageHeader> {
     const I32: u8 = 5;
     const STRUCT: u8 = 12;
     let mut t = Thrift { b, at: 0 };
@@ -559,7 +594,7 @@ const V2: &[(i16, u8)] = &[(1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (7, 1
 /// A page header's struct, whose fields `typed` (id, type; a boolean as 1)
 /// arrow-rs reads by id: its fields 1 and 3, when they are i32s, or `None`
 /// for each it lacks; `None` if a typed field has another type or comes twice.
-fn header_struct(t: &mut Thrift, typed: &[(i16, u8)]) -> Option<(Option<i32>, Option<i32>)> {
+fn header_struct<B: ThriftBytes>(t: &mut Thrift<B>, typed: &[(i16, u8)]) -> Option<(Option<i32>, Option<i32>)> {
     let (mut last, mut seen, mut first, mut third) = (0i16, 0u32, None, None);
     while let Some((id, ft)) = t.field(&mut last)? {
         let Some(&(_, want)) = typed.iter().find(|f| f.0 == id) else {
@@ -1044,15 +1079,32 @@ fn unknown_logical(meta: &ParquetMetaData) -> bool {
     meta.file_metadata().schema_descr().columns().iter().any(|c| matches!(c.logical_type_ref(), Some(LogicalType::_Unknown { .. })))
 }
 
-/// Thrift's compact protocol, as far as the footer's mending needs it.
-struct Thrift<'a> {
-    b: &'a [u8],
+/// Thrift's compact protocol, as far as the footer's mending and page
+/// headers need it, over bytes in memory or (`HeaderBytes`) in the file.
+struct Thrift<B> {
+    b: B,
     at: usize,
 }
 
-impl Thrift<'_> {
+/// Bytes `Thrift` reads: the byte at `at`, and how many there are.
+trait ThriftBytes {
+    fn byte_at(&mut self, at: usize) -> Option<u8>;
+    fn size(&self) -> usize;
+}
+
+impl ThriftBytes for &[u8] {
+    fn byte_at(&mut self, at: usize) -> Option<u8> {
+        self.get(at).copied()
+    }
+
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<B: ThriftBytes> Thrift<B> {
     fn byte(&mut self) -> Option<u8> {
-        let x = *self.b.get(self.at)?;
+        let x = self.b.byte_at(self.at)?;
         self.at += 1;
         Some(x)
     }
@@ -1129,7 +1181,7 @@ impl Thrift<'_> {
             }
             _ => return None,
         }
-        (self.at <= self.b.len()).then_some(())
+        (self.at <= self.b.size()).then_some(())
     }
 }
 
@@ -1210,7 +1262,7 @@ fn column_meta_type(id: i16) -> Option<u8> {
 /// columns, meta_data) whose type is not Parquet's, or a
 /// dictionary_page_offset of 0 (the chunk's first page is then at
 /// data_page_offset, as for any chunk without the field); `dropped` counts them.
-fn copy_struct(t: &mut Thrift, out: &mut Vec<u8>, path: &mut Vec<i16>, dropped: &mut usize) -> Option<()> {
+fn copy_struct(t: &mut Thrift<&[u8]>, out: &mut Vec<u8>, path: &mut Vec<i16>, dropped: &mut usize) -> Option<()> {
     const TO_META: [i16; 3] = [4, 1, 3];
     let mut last = 0;
     while let Some((id, ty)) = t.field(&mut last)? {
@@ -1306,7 +1358,7 @@ fn decimal_fields(footer: &[u8]) -> Option<Vec<u8>> {
 /// A schema element's name (field 4).
 fn name_of(fields: &Fields) -> Option<&[u8]> {
     let (_, _, v) = fields.iter().find(|f| (f.0, f.1) == (4, 8))?;
-    let mut t = Thrift { b: v, at: 0 };
+    let mut t = Thrift { b: &v[..], at: 0 };
     let n = t.varint()? as usize;
     v.get(t.at..t.at + n)
 }
@@ -1400,7 +1452,7 @@ fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
     rewrite_schema(footer, |fields| {
         let text = fields.iter().any(|(id, ty, v)| match (id, ty) {
             (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 12 || (all && matches!(k, 1 | 4))),
-            (6, 5) => Thrift { b: v, at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
+            (6, 5) => Thrift { b: &v[..], at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
             _ => false,
         });
         if text {
