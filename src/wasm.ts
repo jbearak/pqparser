@@ -79,7 +79,7 @@ export class Core {
       r = f(this.x);
     } catch (e) {
       if (!(e instanceof WebAssembly.RuntimeError)) {
-        this.stopped = e instanceof Error ? e.message : String(e);
+        this.stopped = (e instanceof Error ? e.message : String(e)) || "an error was thrown";
         throw e;
       }
       // A panic's message, if the hook left one (see src/lib.rs).

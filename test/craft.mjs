@@ -96,8 +96,7 @@ export const BROTLI = 4;
  * - `shared`: every chunk of every row group points at one page;
  * - `offsetIndex`: bytes put after the pages, each chunk's offset index;
  *   `pageIndex`: each chunk an offset index of its page; `pad`: bytes after the pages;
- * - `after`: more pages (headers and bodies) after the first, in the chunk;
- * - `rootChildren`: the root's number of children (default: every element of `schema`).
+ * - `after`: more pages (headers and bodies) after the first, in the chunk.
  */
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
@@ -125,7 +124,7 @@ export function parquet(o) {
   let k = 0;
   const footer = new Thrift()
     .i32(1, 1)
-    .list(2, 12, [{ name: "schema", n: o.rootChildren ?? leaves.length }, ...leaves], (t, e) =>
+    .list(2, 12, [{ name: "schema", n: leaves.length }, ...leaves], (t, e) =>
       t.inner((t) => {
         if (e.type !== undefined) t.i32(1, e.type);
         if (e.rep !== undefined) t.i32(3, e.rep);

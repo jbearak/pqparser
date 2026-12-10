@@ -216,6 +216,19 @@ test("a window over many small pages reads each byte of the file about once", ()
   read = 0;
   assert.equal(r.readColumns([0], { start: n - 2048, count: 2048 })[0].values.length, 2048);
   assert.ok(read < 2 * b.length, `${read} bytes read of a file of ${b.length}`);
+  // Two columns read in turn, a page each (the footer's sizes make batches
+  // of one row): each header read takes a few dozen bytes, not 64 KiB.
+  const m = 20000;
+  const two = [0, 1].map((k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
+  const c = parquet({ rows: m, values: 1, schema: two, body: Buffer.from([1, 0, 0, 0]), after: Buffer.concat(Array.from({ length: m - 1 }, () => one)), chunkMeta: (t) => t.i64(6, 2 ** 40) });
+  read = 0;
+  const s = new pq.ParquetReader((into, at) => {
+    into.set(c.subarray(at, at + into.length));
+    read += into.length;
+  }, c.length);
+  read = 0;
+  assert.equal(s.readColumns([0, 1], { start: m - 2048, count: 2048 })[1].values.length, 2048);
+  assert.ok(read < 4 * c.length, `${read} bytes read of a file of ${c.length}`);
 });
 
 test("a row group of more rows than wasm32 counts is refused, not read wrong", () => {
@@ -238,6 +251,11 @@ test("a row group of more rows than wasm32 counts is refused, not read wrong", (
   const cells = (rows) => r.readRowsAt(rows).map((row) => row[0]?.missing ?? row[0]);
   assert.deepEqual(cells([0, big - 1, 2 * big - 1, 3 * big - 2, 3 * big - 1]), [".", 7, 7, ".", 7]);
   assert.deepEqual([...r.readColumns([0], { start: 3 * big - 2, count: 2 })[0].values], [NaN, 7]);
+  // Exactly 2^32 rows in all: arrow-rs, taking the file's count in 32 bits, read none.
+  const g = 2 ** 30;
+  const four = pq.openParquet(parquet({ rows: g, groups: 4, values: g - 1, schema: x, body: levels([[g - 1, 0]]), after: seven }));
+  assert.equal(four.info.nobs, 2 ** 32);
+  assert.deepEqual(four.readRowsAt([g - 1, 2 ** 32 - 1]).map((row) => row[0]), [7, 7]);
 });
 
 test("a negative row count is refused", () => {
@@ -328,8 +346,12 @@ test("a footer length the file does not hold grows no memory", () => {
       grown = Math.max(grown, this.exports.memory.buffer.byteLength);
     }
   };
+  // Nor a file that does not end in PAR1, whatever its last bytes say.
+  const other = Buffer.alloc(8 * MiB);
+  other.writeUInt32LE(8 * MiB - 16, 8 * MiB - 8);
   try {
     thrown(() => pq.openParquet(b));
+    thrown(() => pq.openParquet(other));
   } finally {
     proto.call = call;
   }

@@ -197,20 +197,25 @@ struct HostRead {
     len: u64,
 }
 
-/// The bytes of the file last read for page headers, and where they start:
-/// arrow-rs reads each page's header through a reader of its own, so a
-/// buffer per reader read 64 KiB a page (12 GB for a window of 200,000
-/// pages of a 4 MB file). Headers that follow one another are read from it.
+/// The bytes of the file last read for page headers, where they start, and
+/// how many of them were read: arrow-rs reads each page's header through a
+/// reader of its own, so a buffer per reader read 64 KiB a page (12 GB for
+/// a window of 200,000 pages of a 4 MB file). Headers that follow one
+/// another are read from it. Each refill takes twice what was read from the
+/// last, from `WINDOW_MIN` to `WINDOW` bytes: columns read in turn, a page
+/// each, take a few dozen bytes a header, not 64 KiB.
 struct Window {
     start: u64,
     bytes: Vec<u8>,
+    used: u64,
 }
 
-/// How many bytes a window holds.
+/// The most and least bytes a window holds.
 const WINDOW: u64 = 64 << 10;
+const WINDOW_MIN: u64 = 64;
 
 thread_local! {
-    static WINDOW_CACHE: RefCell<Window> = const { RefCell::new(Window { start: 0, bytes: Vec::new() }) };
+    static WINDOW_CACHE: RefCell<Window> = const { RefCell::new(Window { start: 0, bytes: Vec::new(), used: WINDOW }) };
 }
 
 impl Read for HostRead {
@@ -232,7 +237,8 @@ impl Read for HostRead {
             let mut w = w.borrow_mut();
             let held = w.start..w.start + w.bytes.len() as u64;
             if !held.contains(&self.at) {
-                let take = WINDOW.min(self.len - self.at) as usize;
+                let take = (2 * w.used).clamp(WINDOW_MIN, WINDOW).min(self.len - self.at) as usize;
+                w.used = 0;
                 w.bytes.resize(take, 0);
                 if unsafe { host_read(w.bytes.as_mut_ptr(), take, self.at as f64) } != 0 {
                     w.bytes.clear();
@@ -243,6 +249,7 @@ impl Read for HostRead {
             let from = (self.at - w.start) as usize;
             let k = n.min(w.bytes.len() - from);
             buf[..k].copy_from_slice(&w.bytes[from..from + k]);
+            w.used += k as u64;
             self.at += k as u64;
             Ok(k)
         })
@@ -572,9 +579,12 @@ fn load(file: &Host) -> Result<Loaded, Fail> {
 /// 240,000 row groups (61 MB) took 6.6 s to read, against 2.2 s so. Only
 /// for a footer the file holds: memory, once grown, stays.
 fn reserve_for_footer(file: &Host) {
-    let Ok(tail) = file.get_bytes(file.len.saturating_sub(8), 8.min(file.len as usize)) else { return };
-    let Some(n) = tail.get(..4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))) else { return };
-    if n.saturating_add(8) > file.len {
+    if file.len < 12 {
+        return;
+    }
+    let Ok(tail) = file.get_bytes(file.len - 8, 8) else { return };
+    let n = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    if tail[4..] != *b"PAR1" || n + 8 > file.len {
         return;
     }
     let n = n as usize;
@@ -595,14 +605,21 @@ struct Mending {
 impl Mending {
     /// The footer decoded, or `None` when the mending has decoded all it may.
     fn decode(&mut self, footer: &[u8]) -> Option<Result<ParquetMetaData, String>> {
-        match self.left.checked_sub(footer.len()) {
-            Some(left) => self.left = left,
-            None => {
-                self.left = 0;
-                return None;
-            }
-        }
+        self.charge(footer.len())?;
         Some(ParquetMetaDataReader::decode_metadata(footer).map_err(|e| e.to_string()))
+    }
+
+    /// Take `n` bytes from what is left, or `None` (and nothing left) when they are not.
+    fn charge(&mut self, n: usize) -> Option<()> {
+        match self.left.checked_sub(n) {
+            Some(left) => self.left = left,
+            None => self.left = 0,
+        }
+        (self.left > 0 || n == 0).then_some(())
+    }
+
+    fn spent(&self) -> bool {
+        self.left == 0
     }
 }
 
@@ -651,7 +668,7 @@ fn mend(file: &Host) -> Result<Loaded, Fail> {
             // where Parquet has bloom_filter_length): it is left out.
             drop_misfit_fields(&footer)
         };
-        footer = mended.ok_or_else(|| if work.left == 0 { first.clone() } else { e })?;
+        footer = mended.ok_or_else(|| if work.spent() { first.clone() } else { e })?;
     };
     if zero_dictionary_offset(&meta) {
         footer = drop_misfit_fields(&footer).ok_or("a column chunk's dictionary page is at byte 0")?;
@@ -669,9 +686,12 @@ fn mend(file: &Host) -> Result<Loaded, Fail> {
 
 /// The metadata with the file's rows the sum of its row groups' rows,
 /// where the footer says otherwise (parquet-rs 0.3 wrote 0): arrow-rs
-/// reads no more rows than the footer's count.
+/// reads no more rows than the footer's count. At most `i32::MAX`: arrow-rs
+/// makes its batches no larger than the count, cast to wasm32's usize, so
+/// 2^32 rows made batches of none. (The rows JavaScript counts are the
+/// row groups'.)
 fn true_rows(meta: ParquetMetaData) -> ParquetMetaData {
-    let rows = meta.row_groups().iter().fold(0i64, |n, g| n.saturating_add(g.num_rows()));
+    let rows = meta.row_groups().iter().fold(0i64, |n, g| n.saturating_add(g.num_rows())).clamp(0, i64::from(i32::MAX));
     let fm = meta.file_metadata();
     if fm.num_rows() == rows {
         return meta;
@@ -1004,41 +1024,48 @@ fn drop_annotation(footer: &[u8], name: &str, which: &[usize]) -> Option<(Vec<u8
 /// put back unless that brings the error back. The caller reads the footer
 /// again and mends whatever error is left.
 fn drop_misfits(footer: &[u8], name: &str, e: &str, work: &mut Mending) -> Option<Vec<u8>> {
-    let mut fixed = |which: &[usize]| {
+    // Each try rewrites the footer and decodes it, charged before both;
+    // once the mending has spent all it may, every try fails at once.
+    let fixed = |work: &mut Mending, which: &[usize]| {
+        work.charge(footer.len())?;
         let (f, _) = drop_annotation(footer, name, which)?;
-        match work.decode(&f)? {
+        match ParquetMetaDataReader::decode_metadata(&f) {
             Ok(_) => Some(f),
-            Err(again) => (again != e).then_some(f),
+            Err(again) => (again.to_string() != e).then_some(f),
         }
     };
     let first = |k: usize| (0..k).collect::<Vec<usize>>();
     let (_, n) = drop_annotation(footer, name, &[])?;
-    fixed(&first(n))?;
+    fixed(work, &first(n))?;
     // Dropping the first `lo` leaves the error; dropping the first `hi` changes it.
     let (mut lo, mut hi) = (0, n);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
-        if fixed(&first(mid)).is_some() {
+        if fixed(work, &first(mid)).is_some() {
             hi = mid;
+        } else if work.spent() {
+            return None;
         } else {
             lo = mid;
         }
     }
-    if let Some(f) = fixed(&[hi - 1]) {
+    if let Some(f) = fixed(work, &[hi - 1]) {
         return Some(f);
     }
     let mut which = first(hi);
     // Each put back reads the footer again: past a few dozen, all stay dropped.
     if hi > 64 {
-        return fixed(&which);
+        return fixed(work, &which);
     }
     for j in (0..hi - 1).rev() {
         let fewer: Vec<usize> = which.iter().copied().filter(|&x| x != j).collect();
-        if fixed(&fewer).is_some() {
+        if fixed(work, &fewer).is_some() {
             which = fewer;
+        } else if work.spent() {
+            return None;
         }
     }
-    fixed(&which)
+    fixed(work, &which)
 }
 
 /// The footer without logical types arrow-rs does not know (Parquet's
