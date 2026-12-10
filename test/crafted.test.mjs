@@ -362,6 +362,30 @@ test("a negative row count is refused", () => {
   assert.equal(thrown(() => pq.openParquet(parquet({ rows: -5, body: Buffer.alloc(4) }))).code, "DTA_CORRUPT");
 });
 
+test("a whole read of rows a footer only claims stops at the first call, not out of heap", async () => {
+  // 300 row groups of 2^31 - 1 rows, 4 bytes of page each (20 KB): planning
+  // every call before the first took 2.5 million objects, and V8 ended the
+  // process. In a child with a small heap, so that a planner that does
+  // fills its heap and not this one's.
+  const { spawnSync } = await import("node:child_process");
+  const craft = new URL("./craft.mjs", import.meta.url).href;
+  const index = new URL("../dist/index.js", import.meta.url).href;
+  const script = `
+    const { parquet } = await import(${JSON.stringify(craft)});
+    const { default: pq } = await import(${JSON.stringify(index)});
+    const r = pq.openParquet(parquet({ rows: 2 ** 31 - 1, groups: 300, body: Buffer.alloc(4), values: 1 }));
+    try { r.readColumns([0]); } catch (e) { console.log(e.code); }`;
+  const run = spawnSync(process.execPath, ["--max-old-space-size=64", "--input-type=module", "-e", script], { timeout: 60000, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr.slice(0, 500));
+  assert.equal(run.stdout.trim(), "DTA_CORRUPT");
+});
+
+test("a read of more rows than JavaScript can hold is DTA_TOO_LARGE, not a bare RangeError", () => {
+  // Text columns come back in an Array, which holds at most 2^32 - 1.
+  const r = pq.openParquet(parquet({ rows: 2 ** 31 - 1, groups: 3, body: Buffer.alloc(4), values: 1, schema: [{ name: "s", type: BYTE_ARRAY, rep: 0 }] }));
+  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_TOO_LARGE");
+});
+
 test("mending a footer stops when it has decoded as much as it may", () => {
   // 64 names, each on 64 INT32 columns annotated UUID: mending them took
   // 4 s (19 s with 20,000 more columns), reading the footer 4,600 times.

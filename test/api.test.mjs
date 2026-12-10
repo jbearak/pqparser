@@ -95,6 +95,21 @@ test("scattered rows read without decoding the rows between them", () => {
   r.close();
 });
 
+test("a categorical's levels read the same on every read, whatever a caller does to the last one", () => {
+  // The level-to-code map is made once per column and kept; each read still
+  // gives the caller its own copy of the levels.
+  const bytes = old.writeParquet({ variables: [{ name: "c", type: "categorical", levels: ["a", "b", "c"], values: [2, 0, null, 1] }] });
+  const r = pq.openParquet(bytes, OPTIONS);
+  assert.deepEqual(r.variables[0].categorical, { levels: ["a", "b", "c"], ordered: false });
+  const first = r.readColumns([0])[0];
+  assert.deepEqual([[...first.codes], first.values, [...first.missing]], [[2, 0, 0, 1], ["a", "b", "c"], [0, 0, 1, 0]]);
+  first.values.reverse();
+  const again = r.readColumns([0], { start: 1, count: 3 })[0];
+  assert.deepEqual([[...again.codes], again.values], [[0, 0, 1], ["a", "b", "c"]]);
+  assert.deepEqual(r.readRows(0, 4).map((row) => row[0]?.missing ?? row[0]), ["c", "a", ".", "b"]);
+  r.close();
+});
+
 test("a file that does not end in PAR1 does not open", () => {
   const bytes = Buffer.from(bytesOf(join(FIXTURES, "compat/pyarrow_default.parquet")));
   bytes.write("BAD!", bytes.length - 4);
