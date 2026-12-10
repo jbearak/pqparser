@@ -169,6 +169,11 @@ its size:
   decoded again for every chunk that holds it), and so are row groups of
   negative rows or of more than 2^31 − 1 (arrow-rs counts rows in 32 bits
   in wasm, and read such row groups wrong).
+- A file of more than 1,000,000 column chunks (row groups times leaf
+  columns) is refused with `DTA_TOO_LARGE`. JavaScript keeps about 160
+  bytes for each chunk it opens, past the module's budget; a footer of
+  4 million chunks took 1.9 GB of heap, and a smaller heap ended Node.
+  table-viewer refuses files of more than 400,000.
 - Offset indexes are left out when they add up to more than 64 MiB, or
   when one lists pages out of order, overlapping or outside their chunk.
   arrow-rs skips pages by the rows the index gives them but decodes the
@@ -182,7 +187,9 @@ its size:
   and takes a dictionary page that follows a data page only in reads
   that decode it. For a column that does not repeat, each header is
   checked as arrow-rs reads it: a V2 page whose rows are not its values,
-  or a dictionary page after a data page, is an error.
+  a data page that takes the chunk past its row group's rows (arrow-rs
+  read the rest as the next group's first rows), or a dictionary page
+  after a data page, is an error.
 - A footer in which a struct gives the same field twice is refused.
   Readers take different copies (arrow-rs the first of two schema
   lists, pyarrow the last), so one file would read as different
