@@ -665,7 +665,9 @@ export class ParquetReader implements TableReader {
   /** The value label set `name` from the dta profile, or undefined (also for a set that breaks a rule). */
   valueLabels(name: string): ValueLabels | undefined {
     this.open;
-    if (!this.labels.has(name)) this.labels.set(name, this.profile?.sets.has(name) ? labelSet(this.profile.sets.get(name)) : undefined);
+    // Only the profile's sets are kept: a name it lacks is not held for the reader's life.
+    if (!this.profile?.sets.has(name)) return undefined;
+    if (!this.labels.has(name)) this.labels.set(name, labelSet(this.profile.sets.get(name)));
     return this.labels.get(name);
   }
 
