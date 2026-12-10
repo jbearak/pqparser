@@ -118,6 +118,22 @@ test("an offset index shared by every column chunk is left out, not decoded once
   assert.equal(r.readColumns([63])[0].values[0], 0);
 });
 
+test("a page that holds other rows than its offset index gives it is an error, not rows shifted", () => {
+  // Page A holds 1 to 4 and page B 5 to 7, but the index gives A rows 0 to 2 and B rows 3 to 5:
+  // a read that decoded A gave 4 for row 3, one that skipped it 5.
+  const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);
+  const [a, b] = [dataPage(4, i32(1, 2, 3, 4)), dataPage(3, i32(5, 6, 7))];
+  const index = new Thrift()
+    .list(1, 12, [[4, a.length, 0], [4 + a.length, b.length, 3]], (t, [at, size, row]) => t.inner((t) => t.i64(1, at).i32(2, size).i64(3, row)))
+    .end();
+  const r = pq.openParquet(parquet({ rows: 6, values: 4, body: i32(1, 2, 3, 4), after: b, offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+  assert.equal(thrown(() => r.readRowsAt([2, 3])).code, "DTA_CORRUPT");
+  // B holds the three rows it is given.
+  assert.deepEqual([...r.readColumns([0], { start: 3, count: 3 })[0].values], [5, 6, 7]);
+});
+
 test("pages that hold fewer values than the footer says are an error, not zeros", () => {
   const r = pq.openParquet(parquet({ rows: 1000, values: 2, body: TWO }));
   assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");

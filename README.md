@@ -165,12 +165,20 @@ its size:
   `DTA_TOO_LARGE`. A page of a hundred bytes can inflate to 64 MiB, and
   a 2,048-row window over 2,048 row groups of such pages took a minute.
   Real files use a quarter of it at most (see `crafted.test.mjs`).
+- The columns a read gives back are allocated in JavaScript for the rows
+  it asks for, before any is read. `readColumns` without a `count` asks
+  for every row the row groups claim, and a few bytes can claim 2^31 − 1
+  rows (a column of nulls is one run of levels), so a caller of files it
+  does not trust reads in windows, as table-viewer does.
 - Column chunks that share bytes of the file are refused (each would be
   decoded again for every chunk that holds it), and so are row groups of
   negative rows or of more than 2^31 − 1 (arrow-rs counts rows in 32 bits
   in wasm, and read such row groups wrong).
 - Offset indexes are left out when they add up to more than 64 MiB, or
-  when one lists pages out of order, overlapping or outside their chunk.
+  when one lists pages out of order, overlapping or outside their chunk. A
+  page read by its offset index that holds other rows than the index
+  gives it is an error (arrow-rs would shift the rows after it, but only
+  in reads that decode it).
 - Mending a footer (see above) decodes it at most 8 times its size and
   16 MiB more in all; past that the footer is refused with arrow-rs's
   error.
@@ -217,7 +225,8 @@ The tests (node:test, `test/`):
   the reader allocate, spin or scan without bound: pages and dictionaries
   that claim gigabytes, gzip and brotli bombs, row groups of pages that
   inflate a million times, lists of phantom elements, shared column
-  chunks and offset indexes, row groups past 2^31 rows, short pages,
+  chunks and offset indexes, offset indexes that misplace rows, row
+  groups past 2^31 rows, short pages,
   thousands of tiny pages, footers that take long mending, statistics of
   megabytes, and very wide schemas; and files from 1.1.0 that compress
   well, read within the work allowed.
