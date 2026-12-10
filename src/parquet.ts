@@ -545,8 +545,13 @@ export class ParquetReader implements TableReader {
   private readonly groups: readonly RowGroup[];
   /** Each variable name's first index, once a column is asked for by name. */
   private byName?: Map<string, number>;
-  /** Each profile categorical's level-to-code map, made at its first read: the levels are fixed, and remaking it on every read cost time in proportion to them. */
-  private readonly codes = new Map<number, Map<string, number>>();
+  /**
+   * Each profile categorical's levels, copied at open so that reads do not
+   * follow a caller's changes to `variables[k].categorical.levels`, and its
+   * level-to-code map, made at its first read and kept: remaking it on
+   * every read cost time in proportion to the levels.
+   */
+  private readonly fixedLevels: ({ levels: readonly string[]; codes?: Map<string, number> } | undefined)[];
   private readonly onClose?: () => void;
 
   /** Open a file given a function that reads its bytes and its length. */
@@ -564,7 +569,11 @@ export class ParquetReader implements TableReader {
     core.call((x) => x.pq_meta());
     const meta: RawMeta = JSON.parse(core.text());
     const tail = new Uint8Array(8);
-    read(tail, length - 8);
+    try {
+      read(tail, length - 8);
+    } catch (e) {
+      throw dtaError("DTA_IO", "reading the file failed", e);
+    }
     const warnings: string[] = [];
     const warn = (w: string) => warnings.push(w);
     for (const [name, why] of meta.ignored) warn(`column "${name}": its annotation does not fit its physical type, which is read instead (${why})`);
@@ -613,6 +622,7 @@ export class ParquetReader implements TableReader {
     const described = meta.fields.map((f, k) => describe(f, kinds[k], meta, int64, profile, extra[k]));
     this.variables = Object.freeze(described.map((d) => d.v));
     this.modes = described.map((d) => d.mode);
+    this.fixedLevels = this.variables.map((v) => (v.categorical?.levels ? { levels: [...v.categorical.levels] } : undefined));
     this.nested = this.variables.filter((v) => v.role === "nested").map((v) => v.name);
     this.profile = profile;
     this.core = core;
@@ -758,16 +768,21 @@ export class ParquetReader implements TableReader {
         }
       }
     }
+    const fixed = distinct.map((k) => {
+      const f = this.fixedLevels[k];
+      if (f && !f.codes) f.codes = new Map(f.levels.map((l, i) => [l, i]));
+      return f;
+    });
     let out: TableColumn[];
     try {
-      out = vars.map((v) => {
+      out = vars.map((v, j) => {
         switch (v.columnKind) {
           case "number":
             return { kind: "number", values: new Float64Array(count), missing: new Uint8Array(count) };
           case "bigint":
             return { kind: "bigint", values: v.type === "uint64" ? new BigUint64Array(count) : new BigInt64Array(count), missing: new Uint8Array(count) };
           case "dictionary":
-            return { kind: "dictionary", codes: new Uint32Array(count), values: v.categorical?.levels ? [...v.categorical.levels] : [], missing: new Uint8Array(count) };
+            return { kind: "dictionary", codes: new Uint32Array(count), values: fixed[j] ? [...fixed[j].levels] : [], missing: new Uint8Array(count) };
           default:
             return { kind: "string", values: new Array<string | Uint8Array>(count), missing: new Uint8Array(count) };
         }
@@ -776,12 +791,7 @@ export class ParquetReader implements TableReader {
       if (e instanceof RangeError) throw dtaError("DTA_TOO_LARGE", `${count} rows do not fit in memory here; read fewer at a time`, e);
       throw e;
     }
-    const levels = distinct.map((k, j) => {
-      const fixed = vars[j].categorical?.levels;
-      if (!fixed) return new Map<string, number>();
-      if (!this.codes.has(k)) this.codes.set(k, new Map(fixed.map((l, i) => [l, i])));
-      return this.codes.get(k)!;
-    });
+    const levels = fixed.map((f) => f?.codes ?? new Map<string, number>());
     const fields = Uint32Array.from(distinct);
     const modes = Uint8Array.from(distinct, (k) => this.modes[k]);
     // The file row of output row `i`, for messages.

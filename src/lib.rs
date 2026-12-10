@@ -1383,10 +1383,18 @@ fn stat(o: &mut String, s: &Statistics, max: bool) {
 /// or the reason it could not be read.
 fn arrow_fields(o: &mut String, text: &str) {
     let fields = base64::engine::general_purpose::STANDARD.decode(text).map_err(|e| e.to_string()).and_then(|bytes| {
-        let slice = if bytes.len() > 8 && bytes[..4] == [255; 4] { &bytes[8..] } else { &bytes[..] };
-        let message = arrow_ipc::root_as_message(slice).map_err(|e| e.to_string())?;
-        let schema = message.header_as_schema().ok_or("the message is not a schema")?;
-        arrow_ipc::convert::try_fb_to_schema(schema).map_err(|e| e.to_string())
+        let schema_of = |slice: &[u8]| {
+            let message = arrow_ipc::root_as_message(slice).map_err(|e| e.to_string())?;
+            let schema = message.header_as_schema().ok_or("the message is not a schema")?;
+            arrow_ipc::convert::try_fb_to_schema(schema).map_err(|e| e.to_string())
+        };
+        if bytes.len() > 8 && bytes[..4] == [255; 4] {
+            return schema_of(&bytes[8..]);
+        }
+        // As arrow-rs reads it, then as Arrow's legacy framing (a 4-byte
+        // length and no continuation marker), which pyarrow writes with
+        // `use_legacy_format=True` and reads.
+        schema_of(&bytes).or_else(|e| if bytes.len() > 4 { schema_of(&bytes[4..]).map_err(|_| e) } else { Err(e) })
     });
     match fields {
         Ok(schema) => {

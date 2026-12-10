@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { FIXTURES, OPTIONS, bytesOf, old, plain, pq } from "./helpers.mjs";
+import { parquet } from "./craft.mjs";
+import { FIXTURES, OPTIONS, bytesOf, old, plain, pq, pqNode } from "./helpers.mjs";
 
 const bytes = bytesOf(join(FIXTURES, "compat/pyarrow_nested.parquet"));
 const code = (c) => (e) => e.code === c;
@@ -95,12 +96,14 @@ test("scattered rows read without decoding the rows between them", () => {
   r.close();
 });
 
-test("a categorical's levels read the same on every read, whatever a caller does to the last one", () => {
+test("a categorical's levels read the same on every read, whatever a caller does to those it was given", () => {
   // The level-to-code map is made once per column and kept; each read still
   // gives the caller its own copy of the levels.
   const bytes = old.writeParquet({ variables: [{ name: "c", type: "categorical", levels: ["a", "b", "c"], values: [2, 0, null, 1] }] });
   const r = pq.openParquet(bytes, OPTIONS);
   assert.deepEqual(r.variables[0].categorical, { levels: ["a", "b", "c"], ordered: false });
+  // Before, a caller's change to the levels it was given made reads throw DTA_INVALID.
+  r.variables[0].categorical.levels.shift();
   const first = r.readColumns([0])[0];
   assert.deepEqual([[...first.codes], first.values, [...first.missing]], [[2, 0, 0, 1], ["a", "b", "c"], [0, 0, 1, 0]]);
   first.values.reverse();
@@ -108,6 +111,18 @@ test("a categorical's levels read the same on every read, whatever a caller does
   assert.deepEqual([[...again.codes], again.values], [[0, 0, 1], ["a", "b", "c"]]);
   assert.deepEqual(r.readRows(0, 4).map((row) => row[0]?.missing ?? row[0]), ["c", "a", ".", "b"]);
   r.close();
+});
+
+test("an ARROW:schema in Arrow's legacy framing gives its time zone, as pyarrow reads it", () => {
+  // The schema message as dta-parser 1.1.0 writes it (continuation marker,
+  // length, message), then with only the length, as pyarrow writes with
+  // use_legacy_format=True.
+  const text = Buffer.from(old.writeParquet({ variables: [{ name: "x", type: "timestamp", unit: "us", timeZone: "America/New_York", values: [0] }] })).toString("latin1");
+  const ipc = Buffer.from(text.slice(text.indexOf("ARROW:schema")).match(/\/{4}[A-Za-z0-9+/=]+/)[0], "base64");
+  assert.deepEqual([...ipc.subarray(0, 4)], [255, 255, 255, 255]);
+  const legacy = ipc.subarray(4).toString("base64");
+  const r = pq.openParquet(parquet({ rows: 1, body: Buffer.alloc(8), schema: [{ name: "x", type: 2, rep: 0, ct: 10 }], kv: [["ARROW:schema", legacy]] }));
+  assert.deepEqual([r.variables[0].type, r.variables[0].timeZone, r.info.warnings], ["timestamp", "America/New_York", []]);
 });
 
 test("a file that does not end in PAR1 does not open", () => {
@@ -136,6 +151,29 @@ test("openParquetFile refuses a named pipe at once, not waiting for a writer", {
     const run = spawnSync(process.execPath, ["-e", script], { timeout: 10000, encoding: "utf8" });
     assert.equal(run.signal, null, "openParquetFile waited for a writer");
     assert.equal(run.stdout.trim(), "DTA_IO");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a file written over in place after it was opened is DTA_IO, not the new file's values under the old columns", async () => {
+  const { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "pqparser-"));
+  try {
+    const path = join(dir, "x.parquet");
+    const a = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
+    const b = old.writeParquet({ variables: [{ name: "b", type: "float", values: [3.5, 4.5] }] });
+    for (const byFd of [false, true]) {
+      writeFileSync(path, a);
+      const fd = byFd ? openSync(path, "r") : undefined;
+      const r = pqNode.openParquetFile(byFd ? fd : path);
+      writeFileSync(path, b);
+      // Before, the float's bits were read as the int32 column: 1080033280, 1083179008.
+      assert.throws(() => r.readRows(0, 2), (e) => e.code === "DTA_IO" && /changed/.test(e.cause.message));
+      r.close();
+      if (byFd) closeSync(fd);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
