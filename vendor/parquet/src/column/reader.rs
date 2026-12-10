@@ -343,15 +343,12 @@ where
 
                 // If page has less rows than the remaining records to
                 // be skipped, skip entire page
-                // pqparser: without repetition levels a page holds a row per
-                // level, and reading it decodes `num_levels`; a V2 header's
-                // `num_rows` could say otherwise and so shift every row a
-                // skip lands on. (An offset index gives only `num_rows`.)
-                let rows = if self.rep_level_decoder.is_none() {
-                    metadata.num_levels.or(metadata.num_rows)
-                } else {
-                    metadata.num_rows
-                };
+                let rows = metadata.num_rows.or_else(|| {
+                    // If no repetition levels, num_levels == num_rows
+                    self.rep_level_decoder
+                        .is_none()
+                        .then_some(metadata.num_levels)?
+                });
 
                 if let Some(rows) = rows
                     && rows <= remaining_records
