@@ -173,6 +173,16 @@ test("a page type read past 32 bits is read as arrow-rs reads it", () => {
   assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
 });
 
+test("an indexed page whose header has a field of a type arrow-rs skips (a UUID) reads", () => {
+  const uuid = (t) => t.head(9, 13).bytes(Buffer.alloc(15)); // a varint 15, then 15 zero bytes: 16 bytes
+  const head = new Thrift().i32(1, 0).i32(2, TWO.length).i32(3, TWO.length).struct(5, (t) => t.i32(1, 2).i32(2, 0).i32(3, 3).i32(4, 3));
+  const page = uuid(head).end().length + TWO.length;
+  const index = new Thrift().list(1, 12, [0], (t) => t.inner((t) => t.i64(1, 4).i32(2, page).i64(3, 0))).end();
+  const r = pq.openParquet(parquet({ rows: 2, body: TWO, header: uuid, offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+  assert.deepEqual([...r.readColumns([0])[0].values], [1, 2]);
+});
+
 test("an indexed page whose header gives its values twice is an error", () => {
   // arrow-rs takes the second count (4); the index gives the page 3 rows.
   const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);

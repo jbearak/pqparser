@@ -939,6 +939,8 @@ impl Thrift<'_> {
             1..=3 => self.at = self.at.checked_add(1)?,
             4..=6 => drop(self.varint()?),
             7 => self.at = self.at.checked_add(8)?,
+            // A UUID: 16 bytes, as arrow-rs skips it.
+            13 => self.at = self.at.checked_add(16)?,
             8 => {
                 let n = usize::try_from(self.varint()?).ok()?;
                 self.at = self.at.checked_add(n)?;
