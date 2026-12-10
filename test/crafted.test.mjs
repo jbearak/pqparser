@@ -134,6 +134,53 @@ test("a page that holds other rows than its offset index gives it is an error, n
   assert.deepEqual([...r.readColumns([0], { start: 3, count: 3 })[0].values], [5, 6, 7]);
 });
 
+test("a data page v2 is held to its values, not the rows it claims, against its offset index", () => {
+  // B claims the 3 rows the index gives it but holds 4 values, which arrow-rs reads as rows.
+  const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);
+  const four = i32(4, 5, 6, 7);
+  const v2 = new Thrift().i32(1, 3).i32(2, four.length).i32(3, four.length);
+  v2.struct(8, (t) => t.i32(1, 4).i32(2, 0).i32(3, 3).i32(4, 0).i32(5, 0).i32(6, 0));
+  const [a, b, c] = [dataPage(3, i32(1, 2, 3)), Buffer.concat([v2.end(), four]), dataPage(3, i32(8, 9, 10))];
+  const pages = [[4, a.length, 0], [4 + a.length, b.length, 3], [4 + a.length + b.length, c.length, 6]];
+  const index = new Thrift().list(1, 12, pages, (t, [at, size, row]) => t.inner((t) => t.i64(1, at).i32(2, size).i64(3, row))).end();
+  const r = pq.openParquet(parquet({ rows: 9, values: 3, body: i32(1, 2, 3), after: Buffer.concat([b, c]), offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+  assert.deepEqual([...r.readColumns([0], { start: 6, count: 3 })[0].values], [8, 9, 10]);
+});
+
+test("a data page before a chunk's first indexed page, where arrow-rs reads the dictionary, is an error", () => {
+  // A (1 to 3) sits where the dictionary would be, B (5 to 7) is indexed as rows 0 to 2.
+  const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);
+  const [a, b] = [dataPage(3, i32(1, 2, 3)), dataPage(3, i32(5, 6, 7))];
+  const index = new Thrift().list(1, 12, [[4 + a.length, b.length, 0]], (t, [at, size, row]) => t.inner((t) => t.i64(1, at).i32(2, size).i64(3, row))).end();
+  const r = pq.openParquet(parquet({ rows: 3, body: i32(1, 2, 3), after: b, offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+});
+
+test("an indexed page whose header gives its values twice is an error", () => {
+  // arrow-rs takes the second count (4); the index gives the page 3 rows.
+  const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);
+  const body = i32(1, 2, 3, 4);
+  const header = (t) => t.struct(5, (t) => t.i32(1, 4).i32(2, 0).i32(3, 3).i32(4, 3));
+  // The page as parquet() writes it: its header, with the second count, and the values.
+  const head = new Thrift().i32(1, 0).i32(2, body.length).i32(3, body.length).struct(5, (t) => t.i32(1, 3).i32(2, 0).i32(3, 3).i32(4, 3));
+  const page = header(head).end().length + body.length;
+  const index = new Thrift().list(1, 12, [0], (t) => t.inner((t) => t.i64(1, 4).i32(2, page).i64(3, 0))).end();
+  const r = pq.openParquet(parquet({ rows: 3, values: 3, body, header, offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+});
+
+test("a caller that sorts info.rowGroups does not change what a read gives", () => {
+  const r = pq.openParquet(parquet({ rows: 2, groups: 3, body: TWO }));
+  r.info.rowGroups.sort((a, b) => b.firstRow - a.firstRow);
+  assert.deepEqual(r.readRows(0, 6).flat(), [1, 2, 1, 2, 1, 2]);
+  assert.deepEqual(r.readRows(4, 1).flat(), [1]);
+  assert.deepEqual(r.readRowsAt([5, 0]).flat(), [2, 1]);
+});
+
 test("pages that hold fewer values than the footer says are an error, not zeros", () => {
   const r = pq.openParquet(parquet({ rows: 1000, values: 2, body: TWO }));
   assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
@@ -179,6 +226,19 @@ test("reading many columns does not look each one up in a list", () => {
   }
   // 12.5 million when each column was looked up in the list of them.
   assert.ok(scanned < 50000, `${scanned} elements scanned`);
+  // By name too (findIndex over the variables per name was as many).
+  const findIndex = Array.prototype.findIndex;
+  scanned = 0;
+  Array.prototype.findIndex = function (...args) {
+    scanned += this.length;
+    return findIndex.apply(this, args);
+  };
+  try {
+    assert.equal(r.readColumns(leaves.map((l) => l.name)).length, 5000);
+  } finally {
+    Array.prototype.findIndex = findIndex;
+  }
+  assert.ok(scanned < 50000, `${scanned} elements scanned by name`);
 });
 
 test("a value label code named like an Object method is not a missing value", () => {

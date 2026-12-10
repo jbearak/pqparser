@@ -622,10 +622,6 @@ pub struct SerializedPageReader<R: ChunkReader> {
     state: SerializedPageReaderState,
 
     context: SerializedPageReaderContext,
-
-    /// pqparser: whether the column repeats no level, so that a data page
-    /// holds a row per value, and an offset index's rows can be checked.
-    flat: bool,
 }
 
 impl<R: ChunkReader> SerializedPageReader<R> {
@@ -729,7 +725,6 @@ impl<R: ChunkReader> SerializedPageReader<R> {
             state,
             physical_type: meta.column_type(),
             context,
-            flat: meta.column_descr().max_rep_level() == 0,
         })
     }
 
@@ -1043,7 +1038,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     page_locations,
                     dictionary_page,
                     page_index,
-                    total_rows,
+                    ..
                 } => {
                     let (front, is_dictionary_page) = match dictionary_page.take() {
                         Some(front) => (front, true),
@@ -1052,13 +1047,6 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                             None => return Ok(None),
                         },
                     };
-                    // pqparser: the rows the offset index gives this page, up
-                    // to the next page's first row. A page that held others
-                    // would shift every row after it, but only in reads that
-                    // decode it, so a read would give other values for a row
-                    // than one that skips the page.
-                    let next = page_locations.front().map_or(*total_rows as i64, |p| p.first_row_index);
-                    let rows = next.saturating_sub(front.first_row_index);
 
                     let page_len = usize::try_from(front.compressed_page_size)?;
                     let buffer = self.reader.get_bytes(front.offset as u64, page_len)?;
@@ -1077,28 +1065,12 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     if !is_dictionary_page {
                         *page_index += 1;
                     }
-                    let page = decode_page(
+                    decode_page(
                         header,
                         bytes,
                         self.physical_type,
                         self.decompressor.as_mut(),
-                    )?;
-                    // pqparser: a data page of a flat column holds the rows its
-                    // offset index gives it, a row per value.
-                    if self.flat && page.is_data_page() {
-                        let held = match &page {
-                            Page::DataPageV2 { num_rows, .. } => *num_rows,
-                            p => p.num_values(),
-                        };
-                        if i64::from(held) != rows {
-                            return Err(general_err!(
-                                "a page holds {} rows where the offset index gives it {}",
-                                held,
-                                rows
-                            ));
-                        }
-                    }
-                    page
+                    )?
                 }
             };
 
