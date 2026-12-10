@@ -226,10 +226,10 @@ The tests (node:test, `test/`):
   that claim gigabytes, gzip and brotli bombs, row groups of pages that
   inflate a million times, lists of phantom elements, shared column
   chunks and offset indexes, offset indexes that misplace rows, row
-  groups past 2^31 rows, short pages,
-  thousands of tiny pages, footers that take long mending, statistics of
-  megabytes, and very wide schemas; and files from 1.1.0 that compress
-  well, read within the work allowed.
+  groups past 2^31 rows, short pages, thousands of tiny pages, footers
+  that take long mending, statistics of megabytes, and very wide
+  schemas; and files from 1.1.0 that compress well, read within the work
+  allowed.
 - `corpus.test.mjs`: Apache's parquet-testing corpus (70 files, see
   `test/fixtures/parquet-testing/README.md`) against what pyarrow reads
   from it (`scripts/expected.py`), with the exceptions listed in the
