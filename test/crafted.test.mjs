@@ -320,7 +320,7 @@ test("a window over many small pages reads each byte of the file about once", ()
   // of one row): each header read takes a few dozen bytes, not 64 KiB.
   const m = 20000;
   const two = [0, 1].map((k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
-  const c = parquet({ rows: m, values: 1, schema: two, body: Buffer.from([1, 0, 0, 0]), after: Buffer.concat(Array.from({ length: m - 1 }, () => one)), chunkMeta: (t) => t.i64(6, 2 ** 40) });
+  const c = parquet({ rows: m, values: 1, schema: two, body: Buffer.from([1, 0, 0, 0]), after: Buffer.concat(Array.from({ length: m - 1 }, () => one)), chunkUncompressed: 2 ** 40 });
   read = 0;
   const s = new pq.ParquetReader((into, at) => {
     into.set(c.subarray(at, at + into.length));
@@ -571,4 +571,80 @@ test("a footer length the file does not hold grows no memory", () => {
     proto.call = call;
   }
   assert.ok(grown < 16 * MiB, `${grown / MiB} MiB`);
+});
+
+test("a footer that gives a field twice is refused, not read as one reader or another reads it", () => {
+  // Two schema lists, of an INT32 and of a FLOAT: arrow-rs took the first,
+  // pyarrow the last, so the one file read as different columns in each.
+  const schema = (type) => (t) =>
+    t.list(2, 12, [{ name: "schema", n: 1 }, { name: "x", type, rep: 0 }], (t, e) =>
+      t.inner((t) => {
+        if (e.type !== undefined) t.i32(1, e.type).i32(3, e.rep);
+        t.binary(4, e.name);
+        if (e.n !== undefined) t.i32(5, e.n);
+      }),
+    );
+  const e = thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, footer: schema(4) })));
+  assert.equal(e.code, "DTA_CORRUPT");
+  assert.match(e.message, /gives field 2 of a struct twice/);
+  // And a column chunk's field given twice.
+  assert.equal(thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: (t) => t.i64(5, 3) }))).code, "DTA_CORRUPT");
+  // And a field given twice after structs nested as deep as arrow-rs skips
+  // (64 from an unknown field, here inside a column chunk).
+  const deep = (t, n) => (n ? t.struct(1, (t) => deep(t, n - 1)) : t);
+  const nested = (t) => t.struct(100, (t) => deep(t, 60));
+  pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: nested }));
+  assert.match(thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: nested, footer: (t) => t.i64(3, 2) }))).message, /gives field 3 of a struct twice/);
+  // A read of the footer that fails once is an error, not a footer left unchecked.
+  const b = parquet({ rows: 2, body: TWO, footer: (t) => t.i64(3, 2) });
+  const footerAt = b.length - 8 - b.readUInt32LE(b.length - 8);
+  let failed = false;
+  const once = (into, at) => {
+    if (at === footerAt && !failed) {
+      failed = true;
+      // Nothing to show for it, even: the module took that as no error.
+      throw undefined;
+    }
+    into.set(b.subarray(at, at + into.length));
+  };
+  assert.equal(thrown(() => new pq.ParquetReader(once, b.length)).code, "DTA_IO");
+});
+
+test("a repeated INT96 field does not stop a read of another INT96 column", () => {
+  // Reading INT96 columns again in seconds gave the list a timestamp's type too.
+  const stamp = Buffer.alloc(12);
+  stamp.writeUInt32LE(100, 0);
+  stamp.writeUInt32LE(2440588, 8);
+  const columns = [
+    { name: "stamp", rep: 0, page: dataPage(1, stamp) },
+    { name: "list", rep: 2, page: dataPage(1, Buffer.concat([levels([[1, 0]]), levels([[1, 1]]), stamp])) },
+  ];
+  let at = 4;
+  for (const c of columns) [c.at, at] = [at, at + c.page.length];
+  const footer = new Thrift()
+    .i32(1, 1)
+    .list(2, 12, [null, ...columns], (t, c) => t.inner((t) => (c ? t.i32(1, 3).i32(3, c.rep).binary(4, c.name) : t.binary(4, "schema").i32(5, 2))))
+    .i64(3, 1)
+    .list(4, 12, [0], (t) =>
+      t.inner((t) =>
+        t
+          .list(1, 12, columns, (t, c) =>
+            t.inner((t) =>
+              t.i64(2, c.at).struct(3, (t) => {
+                t.i32(1, 3).list(2, 5, [0, 3], (t, v) => t.zigzag(v)).list(3, 8, [c.name], (t, v) => t.bytes(v));
+                t.i32(4, 0).i64(5, 1).i64(6, c.page.length).i64(7, c.page.length).i64(9, c.at);
+              }),
+            ),
+          )
+          .i64(2, at - 4)
+          .i64(3, 1),
+      ),
+    )
+    .end();
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(footer.length);
+  const b = Buffer.concat([Buffer.from("PAR1"), ...columns.map((c) => c.page), footer, length, Buffer.from("PAR1")]);
+  const [mine] = pq.openParquet(b).readColumns(["stamp"]);
+  assert.deepEqual([...mine.values], [100n]);
+  assert.deepEqual([...mine.values], [...old.openParquet(b).readColumns(["stamp"])[0].values]);
 });
