@@ -392,7 +392,8 @@ fn page_values(b: &[u8]) -> Option<Option<i32>> {
     match ty? {
         0 => Some(Some(v1?)),
         3 => Some(Some(v2?)),
-        _ => Some(None),
+        1 | 2 => Some(None),
+        _ => None,
     }
 }
 
@@ -600,6 +601,11 @@ fn offset_indexes_sound(meta: &ParquetMetaData) -> bool {
             let Some(oi) = index.offset_index(g, c) else { continue };
             let Some((start, end)) = chunk_range(chunk) else { return false };
             let (mut at, mut row) = (start, -1i64);
+            // arrow-rs reads the bytes before the first page as the
+            // dictionary, their length cast to i32.
+            if oi.page_locations().first().is_some_and(|p| p.offset.saturating_sub(start) > i64::from(i32::MAX)) {
+                return false;
+            }
             for (k, p) in oi.page_locations().iter().enumerate() {
                 let first = if k == 0 { p.first_row_index == 0 } else { p.first_row_index > row };
                 let size = i64::from(p.compressed_page_size);
@@ -904,9 +910,10 @@ impl Thrift<'_> {
         None
     }
 
+    /// ZigZag in 64 bits, then cut to 32, as arrow-rs reads an i32.
     fn i32(&mut self) -> Option<i32> {
-        let v = self.varint()? as u32;
-        Some((v >> 1) as i32 ^ -((v & 1) as i32))
+        let v = self.varint()?;
+        Some(((v >> 1) as i64 ^ -((v & 1) as i64)) as i32)
     }
 
     /// The next field's id and type, or `None` at the struct's end.
@@ -917,7 +924,7 @@ impl Thrift<'_> {
         }
         *last = match x >> 4 {
             0 => self.i32()? as i16,
-            delta => *last + delta as i16,
+            delta => last.checked_add(delta as i16)?,
         };
         Some(Some((*last, x & 0x0f)))
     }

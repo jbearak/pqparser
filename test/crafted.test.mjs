@@ -159,6 +159,20 @@ test("a data page before a chunk's first indexed page, where arrow-rs reads the 
   assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
 });
 
+test("a page type read past 32 bits is read as arrow-rs reads it", () => {
+  // 0x1FFFFFFFF: arrow-rs ZigZag-decodes it in 64 bits and cuts to 0, a data page;
+  // cut to 32 bits first it was i32::MIN, which passed as no data page.
+  const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);
+  // The slot as parquet() writes it: its header and three values.
+  const head = new Thrift().head(1, 5).varint(0x1ffffffffn).i32(2, 12).i32(3, 12).struct(5, (t) => t.i32(1, 3).i32(2, 0).i32(3, 3).i32(4, 3));
+  const slot = head.end().length + 12;
+  const b = dataPage(3, i32(5, 6, 7));
+  const index = new Thrift().list(1, 12, [[4 + slot, b.length, 0]], (t, [at, size, row]) => t.inner((t) => t.i64(1, at).i32(2, size).i64(3, row))).end();
+  const r = pq.openParquet(parquet({ rows: 3, body: i32(1, 2, 3), typeWire: 0x1ffffffffn, after: b, offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+  assert.equal(thrown(() => r.readColumns([0])).code, "DTA_CORRUPT");
+});
+
 test("an indexed page whose header gives its values twice is an error", () => {
   // arrow-rs takes the second count (4); the index gives the page 3 rows.
   const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);

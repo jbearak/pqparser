@@ -101,8 +101,8 @@ export const BROTLI = 4;
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
   const rows = o.rows ?? 1;
-  const header = new Thrift()
-    .i32(1, o.dictionary ? 2 : 0)
+  // `typeWire`: the page type's varint as written, not ZigZag-encoded.
+  const header = (o.typeWire === undefined ? new Thrift().i32(1, o.dictionary ? 2 : 0) : new Thrift().head(1, 5).varint(o.typeWire))
     .i32(2, o.uncompressed ?? o.body.length)
     .i32(3, o.body.length);
   if (o.dictionary) header.struct(7, (t) => t.i32(1, o.values ?? rows).i32(2, 0));

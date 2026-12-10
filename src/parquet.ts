@@ -663,7 +663,7 @@ export class ParquetReader implements TableReader {
       this.byName = new Map();
       this.variables.forEach((v, k) => this.byName!.has(v.name) || this.byName!.set(v.name, k));
     }
-    const i = typeof column === "number" ? column : (this.byName!.get(column) ?? -1);
+    const i = typeof column === "number" ? column : (this.byName?.get(column) ?? -1);
     if (!Number.isInteger(i) || i < 0 || i >= this.variables.length) {
       const names = this.variables.slice(0, 20).map((v) => JSON.stringify(v.name)).join(", ");
       const more = this.variables.length > 20 ? ` and ${this.variables.length - 20} more` : "";
