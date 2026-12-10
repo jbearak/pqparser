@@ -382,20 +382,27 @@ test("a whole read of rows a footer only claims stops at the first call, not out
   assert.match(run.stdout.trim(), /^DTA_(CORRUPT|TOO_LARGE)$/);
 });
 
-test("a V2 page whose num_rows is not its num_values reads the same whole and in a window", () => {
+test("a V2 page whose num_rows is not its num_values is refused, not read one way whole and another in a window", () => {
   // Two V2 pages of 10 values, each saying it holds 5 rows. Skipping went by
-  // num_rows and reading by num_values, so a window from row 5 began at 200.
+  // num_rows and reading by num_values: a whole read gave rows 5 to 14 as
+  // 105 to 109, 200 to 204, and a window of them 200 to 209.
   const ints = (a) => Buffer.from(Int32Array.from(a).buffer);
   const v2 = (t, values, rows) => t.struct(8, (t) => t.i32(1, values).i32(2, 0).i32(3, rows).i32(4, 0).i32(5, 0).i32(6, 0).head(7, 2));
-  const second = ints(Array.from({ length: 10 }, (_, i) => 200 + i));
-  const head = new Thrift().i32(1, 3).i32(2, second.length).i32(3, second.length);
-  v2(head, 10, 5);
-  const f = parquet({ rows: 20, body: ints(Array.from({ length: 10 }, (_, i) => 100 + i)), typeWire: 6, header: (t) => v2(t, 10, 5), after: Buffer.concat([head.end(), second]) });
-  const r = pq.openParquet(f);
-  const whole = [...r.readColumns([0])[0].values];
+  const file = (rows) => {
+    const second = ints(Array.from({ length: 10 }, (_, i) => 200 + i));
+    const head = new Thrift().i32(1, 3).i32(2, second.length).i32(3, second.length);
+    v2(head, 10, rows);
+    return parquet({ rows: 20, body: ints(Array.from({ length: 10 }, (_, i) => 100 + i)), typeWire: 6, header: (t) => v2(t, 10, rows), after: Buffer.concat([head.end(), second]) });
+  };
+  const bad = pq.openParquet(file(5));
+  for (const read of [() => bad.readColumns([0]), () => bad.readColumns([0], { start: 5, count: 10 }), () => bad.readRowsAt([5, 14])]) {
+    assert.equal(thrown(read).code, "DTA_CORRUPT");
+  }
+  const good = pq.openParquet(file(10));
+  const whole = [...good.readColumns([0])[0].values];
   assert.deepEqual(whole.slice(5, 15), [105, 106, 107, 108, 109, 200, 201, 202, 203, 204]);
-  assert.deepEqual([...r.readColumns([0], { start: 5, count: 10 })[0].values], whole.slice(5, 15));
-  assert.deepEqual(r.readRowsAt([5, 14]).map((row) => row[0]), [105, 204]);
+  assert.deepEqual([...good.readColumns([0], { start: 5, count: 10 })[0].values], whole.slice(5, 15));
+  assert.deepEqual(good.readRowsAt([5, 14]).map((row) => row[0]), [105, 204]);
 });
 
 test("a dictionary page after a data page is refused, not read one way whole and another in a window", () => {

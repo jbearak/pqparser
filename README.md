@@ -177,6 +177,12 @@ its size:
   repeat, a page the index locates must be a data page of the values the
   index gives it, and what lies before the first (read as the
   dictionary) must not be a data page; otherwise the read is an error.
+- Without an offset index, arrow-rs walks a chunk's page headers, and
+  skips a page by a V2 header's `num_rows` but decodes its `num_values`,
+  and takes a dictionary page that follows a data page only in reads
+  that decode it. For a column that does not repeat, each header is
+  checked as arrow-rs reads it: a V2 page whose rows are not its values,
+  or a dictionary page after a data page, is an error.
 - Mending a footer (see above) decodes it at most 8 times its size and
   16 MiB more in all; past that the footer is refused with arrow-rs's
   error.
