@@ -541,6 +541,10 @@ export class ParquetReader implements TableReader {
   private readonly profile?: Profile;
   private readonly labels = new Map<string, ValueLabels | undefined>();
   private readonly nested: string[];
+  /** The row groups, as `info` gives them, kept apart: reads are planned by them, and `info`'s array is the caller's to change. */
+  private readonly groups: readonly RowGroup[];
+  /** Each variable name's first index, once a column is asked for by name. */
+  private byName?: Map<string, number>;
   private readonly onClose?: () => void;
 
   /** Open a file given a function that reads its bytes and its length. */
@@ -625,6 +629,7 @@ export class ParquetReader implements TableReader {
       firstRow += rows;
       return g;
     });
+    this.groups = [...rowGroups];
     this.info = Object.freeze({
       format: "parquet" as const,
       nobs: firstRow,
@@ -653,7 +658,12 @@ export class ParquetReader implements TableReader {
   }
 
   private index(column: number | string): number {
-    const i = typeof column === "number" ? column : this.variables.findIndex((v) => v.name === column);
+    if (typeof column === "string" && !this.byName) {
+      // Each name's first variable, made once: a scan per name was quadratic.
+      this.byName = new Map();
+      this.variables.forEach((v, k) => this.byName!.has(v.name) || this.byName!.set(v.name, k));
+    }
+    const i = typeof column === "number" ? column : (this.byName?.get(column) ?? -1);
     if (!Number.isInteger(i) || i < 0 || i >= this.variables.length) {
       const names = this.variables.slice(0, 20).map((v) => JSON.stringify(v.name)).join(", ");
       const more = this.variables.length > 20 ? ` and ${this.variables.length - 20} more` : "";
@@ -735,7 +745,7 @@ export class ParquetReader implements TableReader {
       if (v.columnKind === null) throw dtaError("DTA_INVALID", v.notRead ?? `column ${JSON.stringify(v.name)} is not read`, undefined, TypeError);
     }
     // Codecs the module does not read are named before any read.
-    const groups = this.info.rowGroups;
+    const groups = this.groups;
     const unread = this.info.compression.some((c) => !CODECS.has(c));
     for (const [j, k] of unread ? distinct.entries() : []) {
       for (let g = 0; g < groups.length && count > 0; g++) {
@@ -824,7 +834,7 @@ export class ParquetReader implements TableReader {
     const out: [number, number][] = [];
     const end = start + count;
     let at = start;
-    const groups = this.info.rowGroups;
+    const groups = this.groups;
     for (let k = this.groupOf(start); k < groups.length; k++) {
       const g = groups[k];
       const groupEnd = Math.min(end, g.firstRow + g.rows);
@@ -843,7 +853,7 @@ export class ParquetReader implements TableReader {
 
   /** The first row group that ends after row `row` (binary search). */
   private groupOf(row: number): number {
-    const groups = this.info.rowGroups;
+    const groups = this.groups;
     let [lo, hi] = [0, groups.length];
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;

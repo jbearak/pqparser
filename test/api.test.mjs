@@ -29,6 +29,7 @@ test("errors carry 1.1.0's codes and classes", () => {
     assert.ok(want, "1.1.0 throws");
     assert.throws(() => f(a), (e) => e.code === want.code && e.constructor === want.constructor && (e.message === want.message || e.code !== "DTA_OUT_OF_RANGE"));
   };
+  same((r) => r.readColumns([null])); // before any name, so before the names are mapped
   same((r) => r.readColumns([99]));
   same((r) => r.readColumns(["no such column"]));
   same((r) => r.readColumns([0], { start: -1 }));

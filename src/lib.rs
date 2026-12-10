@@ -284,8 +284,148 @@ impl ChunkReader for Host {
         if length > 0 && unsafe { host_read(v.as_mut_ptr(), length, start as f64) } != 0 {
             return Err(parquet::errors::ParquetError::General("reading the file failed".into()));
         }
+        check_indexed(start, length, &v)?;
         Ok(v.into())
     }
+}
+
+/// What a page that an offset index locates must be: a data page of so
+/// many rows, or (the bytes before the first, which arrow-rs reads as the
+/// dictionary) no data page.
+#[derive(Clone, Copy)]
+enum Slot {
+    Rows(i64),
+    NoData,
+}
+
+thread_local! {
+    /// The pages the offset indexes of columns that do not repeat locate,
+    /// by offset and length, in order. arrow-rs reads such a page whole,
+    /// skips pages by the index's rows but decodes the values a page holds:
+    /// a page that held other rows than the index gives it shifted the rows
+    /// after it, only in reads that decoded it, so two reads gave different
+    /// values for a row. Reading a page checks it here.
+    static INDEXED: RefCell<Vec<(u64, u64, Slot)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The pages of `meta`'s offset indexes (see `INDEXED`), of leaves that do not repeat.
+fn indexed_pages(meta: &ParquetMetaData) -> Vec<(u64, u64, Slot)> {
+    let mut pages = Vec::new();
+    let Some(index) = meta.page_index() else { return pages };
+    let descr = meta.file_metadata().schema_descr();
+    for (g, rg) in meta.row_groups().iter().enumerate() {
+        for (c, chunk) in rg.columns().iter().enumerate() {
+            let Some(oi) = index.offset_index(g, c) else { continue };
+            let (Some((start, _)), false) = (chunk_range(chunk), descr.column(c).max_rep_level() > 0) else { continue };
+            let locations = oi.page_locations();
+            if let Some(first) = locations.first().filter(|p| p.offset > start) {
+                pages.push((start as u64, (first.offset - start) as u64, Slot::NoData));
+            }
+            for (k, p) in locations.iter().enumerate() {
+                let next = locations.get(k + 1).map_or(rg.num_rows(), |n| n.first_row_index);
+                pages.push((p.offset as u64, p.compressed_page_size as u64, Slot::Rows(next - p.first_row_index)));
+            }
+        }
+    }
+    pages.sort_unstable_by_key(|p| p.0);
+    pages
+}
+
+/// An error if `bytes`, read at `start`, are a page `INDEXED` holds that is not what it must be.
+fn check_indexed(start: u64, length: usize, bytes: &[u8]) -> parquet::errors::Result<()> {
+    let slot = INDEXED.with(|x| {
+        let x = x.borrow();
+        x.binary_search_by_key(&start, |p| p.0).ok().map(|k| x[k]).filter(|p| p.1 == length as u64).map(|p| p.2)
+    });
+    let Some(slot) = slot else { return Ok(()) };
+    let fail = |why: String| Err(parquet::errors::ParquetError::General(why));
+    match (slot, page_values(bytes)) {
+        (_, None) => fail(format!("the page at byte {start} that an offset index locates has a header this reader does not check")),
+        (Slot::Rows(rows), Some(Some(n))) if i64::from(n) != rows => {
+            fail(format!("the page at byte {start} holds {n} rows where its offset index gives it {rows}"))
+        }
+        (Slot::Rows(_), Some(None)) => fail(format!("the page at byte {start} that an offset index locates is not a data page")),
+        (Slot::NoData, Some(Some(_))) => fail(format!("the data page at byte {start} is where its chunk's dictionary is read")),
+        _ => Ok(()),
+    }
+}
+
+/// The values a page header says its page holds, as arrow-rs takes them
+/// (`num_values` of the header for its type), or `Some(None)` for a page
+/// that is not a data page; `None` for a header that does not read, or
+/// that arrow-rs might read otherwise: a field it reads by its id given
+/// another type, or given twice.
+fn page_values(b: &[u8]) -> Option<Option<i32>> {
+    const I32: u8 = 5;
+    const STRUCT: u8 = 12;
+    let mut t = Thrift { b, at: 0 };
+    let (mut last, mut seen) = (0i16, 0u32);
+    let (mut ty, mut v1, mut v2) = (None, None, None);
+    while let Some((id, ft)) = t.field(&mut last)? {
+        if (1..=8).contains(&id) {
+            if seen & 1 << id != 0 {
+                return None;
+            }
+            seen |= 1 << id;
+        }
+        match id {
+            1..=4 => {
+                let v = (ft == I32).then(|| t.i32())??;
+                if id == 1 {
+                    ty = Some(v);
+                }
+            }
+            5 | 8 if ft == STRUCT => {
+                let n = header_struct(&mut t, if id == 5 { &[(1, I32), (2, I32), (3, I32), (4, I32)] } else { V2 })?;
+                if id == 5 {
+                    v1 = n;
+                } else {
+                    v2 = n;
+                }
+            }
+            6 if ft == STRUCT => drop(header_struct(&mut t, &[])?),
+            7 if ft == STRUCT => drop(header_struct(&mut t, &[(1, I32), (2, I32), (3, 1)])?),
+            5..=8 => return None,
+            _ => t.skip(ft, true, 0)?,
+        }
+    }
+    match ty? {
+        0 => Some(Some(v1?)),
+        3 => Some(Some(v2?)),
+        1 | 2 => Some(None),
+        _ => None,
+    }
+}
+
+/// DataPageHeaderV2's fields that arrow-rs reads by id: six i32s and a boolean.
+const V2: &[(i16, u8)] = &[(1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (7, 1)];
+
+/// A page header's struct, whose fields `typed` (id, type; a boolean as 1)
+/// arrow-rs reads by id: its field 1, when that is an i32, or `Some(None)`
+/// without one; `None` if a typed field has another type or comes twice.
+fn header_struct(t: &mut Thrift, typed: &[(i16, u8)]) -> Option<Option<i32>> {
+    let (mut last, mut seen, mut first) = (0i16, 0u32, None);
+    while let Some((id, ft)) = t.field(&mut last)? {
+        let Some(&(_, want)) = typed.iter().find(|f| f.0 == id) else {
+            t.skip(ft, true, 1)?;
+            continue;
+        };
+        if seen & 1 << id != 0 {
+            return None;
+        }
+        seen |= 1 << id;
+        match (want, ft) {
+            (1, 1 | 2) => {}
+            (5, 5) => {
+                let v = t.i32()?;
+                if id == 1 {
+                    first = Some(v);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(first)
 }
 
 /// What one read leaves for JavaScript, per column.
@@ -402,6 +542,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
     LIMIT.store(FLOOR.saturating_add((len as usize).saturating_mul(PER_BYTE)).min(CEILING), Relaxed);
     match load(&file) {
         Ok(Loaded { meta, footer, ignored }) => {
+            INDEXED.with(|x| *x.borrow_mut() = indexed_pages(&meta));
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
                     file,
@@ -460,6 +601,11 @@ fn offset_indexes_sound(meta: &ParquetMetaData) -> bool {
             let Some(oi) = index.offset_index(g, c) else { continue };
             let Some((start, end)) = chunk_range(chunk) else { return false };
             let (mut at, mut row) = (start, -1i64);
+            // arrow-rs reads the bytes before the first page as the
+            // dictionary, their length cast to i32.
+            if oi.page_locations().first().is_some_and(|p| p.offset.saturating_sub(start) > i64::from(i32::MAX)) {
+                return false;
+            }
             for (k, p) in oi.page_locations().iter().enumerate() {
                 let first = if k == 0 { p.first_row_index == 0 } else { p.first_row_index > row };
                 let size = i64::from(p.compressed_page_size);
@@ -764,9 +910,10 @@ impl Thrift<'_> {
         None
     }
 
+    /// ZigZag in 64 bits, then cut to 32, as arrow-rs reads an i32.
     fn i32(&mut self) -> Option<i32> {
-        let v = self.varint()? as u32;
-        Some((v >> 1) as i32 ^ -((v & 1) as i32))
+        let v = self.varint()?;
+        Some(((v >> 1) as i64 ^ -((v & 1) as i64)) as i32)
     }
 
     /// The next field's id and type, or `None` at the struct's end.
@@ -777,7 +924,7 @@ impl Thrift<'_> {
         }
         *last = match x >> 4 {
             0 => self.i32()? as i16,
-            delta => *last + delta as i16,
+            delta => last.checked_add(delta as i16)?,
         };
         Some(Some((*last, x & 0x0f)))
     }
@@ -792,6 +939,8 @@ impl Thrift<'_> {
             1..=3 => self.at = self.at.checked_add(1)?,
             4..=6 => drop(self.varint()?),
             7 => self.at = self.at.checked_add(8)?,
+            // A UUID: 16 bytes, as arrow-rs skips it.
+            13 => self.at = self.at.checked_add(16)?,
             8 => {
                 let n = usize::try_from(self.varint()?).ok()?;
                 self.at = self.at.checked_add(n)?;
