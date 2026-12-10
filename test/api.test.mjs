@@ -157,13 +157,20 @@ test("openParquetFile refuses a named pipe at once, not waiting for a writer", {
 });
 
 test("a file written over in place after it was opened is DTA_IO, not the new file's values under the old columns", async () => {
-  const { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, closeSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(join(tmpdir(), "pqparser-"));
   try {
     const path = join(dir, "x.parquet");
     const a = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
     const b = old.writeParquet({ variables: [{ name: "b", type: "float", values: [3.5, 4.5] }] });
+    // A rename or chmod changes no byte, and reads go on.
+    writeFileSync(path, a);
+    const kept = pqNode.openParquetFile(path);
+    renameSync(path, `${path}.moved`);
+    chmodSync(`${path}.moved`, 0o600);
+    assert.deepEqual(kept.readRows(0, 2), [[1], [2]]);
+    kept.close();
     for (const byFd of [false, true]) {
       writeFileSync(path, a);
       const fd = byFd ? openSync(path, "r") : undefined;
@@ -177,4 +184,21 @@ test("a file written over in place after it was opened is DTA_IO, not the new fi
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a read that fails while opening is DTA_IO, the last one included", () => {
+  // Opening reads the last 8 bytes three times, the third outside the
+  // module; a ReadAt that throws there gave its own error, with no code.
+  const bytes = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
+  const tails = (fail) => {
+    let seen = 0;
+    return (into, offset) => {
+      if (offset === bytes.length - 8 && ++seen === fail) throw new Error("the disk went away");
+      into.set(bytes.subarray(offset, offset + into.length));
+    };
+  };
+  for (const fail of [1, 2, 3]) {
+    assert.throws(() => new pq.ParquetReader(tails(fail), bytes.length), (e) => e.code === "DTA_IO" && e.cause.message === "the disk went away", `tail read ${fail}`);
+  }
+  new pq.ParquetReader(tails(4), bytes.length).close();
 });

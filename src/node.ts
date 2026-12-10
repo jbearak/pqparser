@@ -26,10 +26,11 @@ export function openParquetFile(file: string | number, options: ParquetOptions =
         done += n;
       }
       // A file written over in place would give the new file's pages under
-      // the old footer's columns: its size or times tell, checked after the
-      // bytes are read so that a write during the read is caught too.
+      // the old footer's columns: its size or modification time tells,
+      // checked after the bytes are read so that a write during the read is
+      // caught too. Not ctime, which a rename or chmod also moves.
       const now = fs.fstatSync(fd, { bigint: true });
-      if (now.size !== stat.size || now.mtimeNs !== stat.mtimeNs || now.ctimeNs !== stat.ctimeNs) {
+      if (now.size !== stat.size || now.mtimeNs !== stat.mtimeNs) {
         throw new Error("the file changed after it was opened");
       }
     };

@@ -377,7 +377,9 @@ test("a whole read of rows a footer only claims stops at the first call, not out
     try { r.readColumns([0]); } catch (e) { console.log(e.code); }`;
   const run = spawnSync(process.execPath, ["--max-old-space-size=64", "--input-type=module", "-e", script], { timeout: 60000, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr.slice(0, 500));
-  assert.equal(run.stdout.trim(), "DTA_CORRUPT");
+  // Where the system will not reserve the output arrays (Linux refuses
+  // terabytes), the read stops before planning, with DTA_TOO_LARGE.
+  assert.match(run.stdout.trim(), /^DTA_(CORRUPT|TOO_LARGE)$/);
 });
 
 test("a read of more rows than JavaScript can hold is DTA_TOO_LARGE, not a bare RangeError", () => {

@@ -187,7 +187,7 @@ its size:
   rows of zeros.
 - `openParquetFile` opens a path without waiting (a named pipe would wait
   for a writer) and refuses what is not a regular file. A read of a
-  file whose size or modification times have changed since it was opened
+  file whose size or modification time has changed since it was opened
   is `DTA_IO`, rather than the new file's pages read under the old
   footer.
 
