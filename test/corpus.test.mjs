@@ -91,3 +91,26 @@ for (const [set, file] of ["parquet-testing", "odd"].flatMap((set) => files(set)
     r.close();
   });
 }
+
+test("every file that gives offset indexes keeps them: none is taken for one that misleads", () => {
+  // An offset index whose pages are out of order, overlap or leave their
+  // chunk is left out (src/lib.rs); a file reads the same without, so
+  // only this shows that the check passes real files.
+  let kept = 0;
+  for (const set of ["parquet-testing", "compat", "legacy", "odd"]) {
+    for (const file of files(set)) {
+      let r;
+      try {
+        r = pq.openParquet(readFileSync(join(FIXTURES, set, file)), OPTIONS);
+      } catch {
+        continue;
+      }
+      r.core.call((x) => x.pq_meta());
+      const [declared, read] = JSON.parse(r.core.text()).offsetIndexes;
+      assert.equal(read, declared, `${set}/${file}`);
+      if (read) kept++;
+      r.close();
+    }
+  }
+  assert.ok(kept >= 40, `${kept} files with offset indexes`);
+});

@@ -18,6 +18,8 @@ interface Exports {
   pq_directory(): number;
   pq_read_end(): void;
   pq_refused(): number;
+  pq_overworked(): number;
+  pq_work(allowed: number): number;
 }
 
 let compiled: WebAssembly.Module | undefined;
@@ -32,6 +34,10 @@ function wasmModule(): WebAssembly.Module {
 }
 
 const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
+function overworkedWhy(allowed: number): string {
+  return `a read of this file would decompress far more than it reads: more than ${allowed} bytes`;
+}
 
 /** One instance of the module, reading one file. */
 export class Core {
@@ -60,8 +66,10 @@ export class Core {
 
   /**
    * Call `f`; -1 is the module's error (its message is the result), a trap
-   * stops the instance. A `pointer` comes back unsigned (wasm32's pointers
-   * reach JavaScript as signed i32s).
+   * stops the instance, and so does any other throw (JavaScript's stack
+   * running out inside the module leaves it part way through a call). A
+   * `pointer` comes back unsigned (wasm32's pointers reach JavaScript as
+   * signed i32s).
    */
   call(f: (x: Exports) => number, pointer = false): number {
     if (this.stopped) throw dtaError("DTA_CORRUPT", `the reader stopped earlier: ${this.stopped}`);
@@ -70,7 +78,10 @@ export class Core {
     try {
       r = f(this.x);
     } catch (e) {
-      if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+      if (!(e instanceof WebAssembly.RuntimeError)) {
+        this.stopped = e instanceof Error ? e.message : String(e);
+        throw e;
+      }
       // A panic's message, if the hook left one (see src/lib.rs).
       let why = e.message;
       try {
@@ -79,18 +90,25 @@ export class Core {
       } catch {
         // The memory is as the trap left it.
       }
-      // An allocation past the module's budget (see src/lib.rs).
+      // An allocation past the module's budget, or past what a read may
+      // do (see src/lib.rs).
       const refused = this.x.pq_refused() >>> 0;
+      const overworked = this.x.pq_overworked();
       if (refused) why = `the file needs more memory than it may have here (${refused} bytes more)`;
+      else if (overworked) why = overworkedWhy(overworked);
       this.stopped = why;
-      throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
+      throw dtaError(refused || overworked ? "DTA_TOO_LARGE" : "DTA_CORRUPT", `the Parquet reader stopped on this file (${why})`, e);
     }
-    // An allocation the budget refused, which the module took as an error.
+    // An allocation refused, which the module took as an error.
     const refused = this.x.pq_refused() >>> 0;
+    const overworked = this.x.pq_overworked();
     if (this.failed !== undefined) throw dtaError("DTA_IO", "reading the file failed", this.failed);
     if (pointer) return r >>> 0;
-    // -1: the file is damaged; -2: a column cannot be read as asked (src/lib.rs).
+    // -1: the file is damaged; -2: a column cannot be read as asked; -3:
+    // the file is larger than the module reads (src/lib.rs).
     if (r === -2) throw dtaError("DTA_INVALID", this.text(), undefined, TypeError);
+    if (r === -3) throw dtaError("DTA_TOO_LARGE", this.text());
+    if (r < 0 && overworked) throw dtaError("DTA_TOO_LARGE", `${this.text()} (${overworkedWhy(overworked)})`);
     if (r < 0) throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", this.text());
     return r;
   }

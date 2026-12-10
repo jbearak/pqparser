@@ -82,17 +82,22 @@ export const GZIP = 2;
 export const BROTLI = 4;
 
 /**
- * A Parquet file: one row group of `rows` rows, its column chunks all one
- * page (`body` after a page header). Options:
+ * A Parquet file: one row group of `rows` rows, each column chunk one page
+ * (`body` after a page header), each a copy of the same. Options:
  * - `schema`: the leaves, as { name, type, rep (0 required, 1 optional), ct (converted type), uuid };
  *   default one REQUIRED INT32 `x`;
  * - `type`: every chunk's physical type; `codec`;
  * - `dictionary`: the page is a dictionary page of `values` values;
  * - `uncompressed`, `values`: the page header's sizes and value count;
  * - `header(t)`: more page header fields; `footer(t)`: more footer fields;
- * - `kv`: key-value metadata; `rowGroup`: false for none;
- * - `offsetIndex`: bytes put after the page, each chunk's offset index;
- *   `pageIndex`: an offset index of the one page; `pad`: bytes after the page.
+ *   `chunkMeta(t)`: more fields of each chunk's ColumnMetaData (after field 11);
+ * - `kv`: key-value metadata; `rowGroup`: false for none; `groups`: how many
+ *   row groups, each of `rows` rows (default 1);
+ * - `shared`: every chunk of every row group points at one page;
+ * - `offsetIndex`: bytes put after the pages, each chunk's offset index;
+ *   `pageIndex`: each chunk an offset index of its page; `pad`: bytes after the pages;
+ * - `after`: more pages (headers and bodies) after the first, in the chunk;
+ * - `rootChildren`: the root's number of children (default: every element of `schema`).
  */
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
@@ -104,11 +109,23 @@ export function parquet(o) {
   if (o.dictionary) header.struct(7, (t) => t.i32(1, o.values ?? rows).i32(2, 0));
   else header.struct(5, (t) => t.i32(1, o.values ?? rows).i32(2, 0).i32(3, 3).i32(4, 3));
   o.header?.(header);
-  const page = Buffer.concat([header.end(), o.body]);
-  const index = o.pageIndex ? new Thrift().list(1, 12, [0], (t) => t.inner((t) => t.i64(1, 4).i32(2, page.length).i64(3, 0))).end() : (o.offsetIndex ?? Buffer.alloc(0));
+  const page = Buffer.concat([header.end(), o.body, o.after ?? Buffer.alloc(0)]);
+  const groups = o.rowGroup === false ? 0 : (o.groups ?? 1);
+  const chunks = o.shared ? 1 : groups * leaves.length;
+  const at = (k) => 4 + (o.shared ? 0 : k * page.length);
+  const pad = o.pad ?? Buffer.alloc(0);
+  // The offset indexes: one per chunk, of its page, or the bytes given, shared.
+  const indexAt = 4 + chunks * page.length + pad.length;
+  const indexes = o.pageIndex
+    ? Array.from({ length: groups * leaves.length }, (_, k) => new Thrift().list(1, 12, [0], (t) => t.inner((t) => t.i64(1, at(k)).i32(2, page.length).i64(3, 0))).end())
+    : o.offsetIndex
+      ? [o.offsetIndex]
+      : [];
+  const indexOf = (k) => (o.pageIndex ? [indexAt + indexes[0].length * k, indexes[k].length] : [indexAt, indexes[0].length]);
+  let k = 0;
   const footer = new Thrift()
     .i32(1, 1)
-    .list(2, 12, [{ name: "schema", n: leaves.length }, ...leaves], (t, e) =>
+    .list(2, 12, [{ name: "schema", n: o.rootChildren ?? leaves.length }, ...leaves], (t, e) =>
       t.inner((t) => {
         if (e.type !== undefined) t.i32(1, e.type);
         if (e.rep !== undefined) t.i32(3, e.rep);
@@ -118,20 +135,23 @@ export function parquet(o) {
         if (e.uuid) t.struct(10, (t) => t.struct(14, () => {}));
       }),
     )
-    .i64(3, rows)
-    .list(4, 12, o.rowGroup === false ? [] : [0], (t) =>
+    .i64(3, rows * (o.groups ?? 1))
+    .list(4, 12, Array.from({ length: groups }, () => 0), (t) =>
       t.inner((t) => {
         t.list(1, 12, leaves, (t, leaf) =>
           t.inner((t) => {
-            t.i64(2, 4).struct(3, (t) => {
+            const start = at(k);
+            t.i64(2, start).struct(3, (t) => {
               t.i32(1, o.type ?? leaf.type ?? INT32);
               t.list(2, 5, [0, 3], (t, e) => t.zigzag(e));
               t.list(3, 8, [leaf.name], (t, s) => t.bytes(s));
               t.i32(4, o.codec ?? 0).i64(5, rows).i64(6, page.length).i64(7, page.length);
-              t.i64(9, 4);
-              if (o.dictionary) t.i64(11, 4);
+              t.i64(9, start);
+              if (o.dictionary) t.i64(11, start);
+              o.chunkMeta?.(t);
             });
-            if (index.length) t.i64(4, 4 + page.length).i32(5, index.length);
+            if (indexes.length) t.i64(4, indexOf(k)[0]).i32(5, indexOf(k)[1]);
+            k++;
           }),
         );
         t.i64(2, page.length).i64(3, rows);
@@ -142,7 +162,8 @@ export function parquet(o) {
   const meta = footer.end();
   const length = Buffer.alloc(4);
   length.writeUInt32LE(meta.length);
-  return Buffer.concat([Buffer.from("PAR1"), page, o.pad ?? Buffer.alloc(0), index, meta, length, Buffer.from("PAR1")]);
+  const pages = Array.from({ length: chunks }, () => page);
+  return Buffer.concat([Buffer.from("PAR1"), ...pages, pad, ...indexes, meta, length, Buffer.from("PAR1")]);
 }
 
 /** A field `id` holding a list of `k` lists, each claiming `n` booleans that are not there. */
@@ -161,4 +182,20 @@ export function hiddenBoolLists(t, id, k, n) {
   for (let i = 0; i < k; i++) inner.byte(0x19).listHead(n, 1);
   t.head(id, 9).listHead(inner.b.length, 1);
   for (const x of inner.b) t.byte(x);
+}
+
+/** A data page v1 (PLAIN values, RLE levels) of `values` values: its header, then `body`. */
+export function dataPage(values, body, uncompressed = body.length) {
+  const header = new Thrift().i32(1, 0).i32(2, uncompressed).i32(3, body.length);
+  header.struct(5, (t) => t.i32(1, values).i32(2, 0).i32(3, 3).i32(4, 3));
+  return Buffer.concat([header.end(), body]);
+}
+
+/** Definition levels of a data page v1 (bit width 1): runs of [count, level]. */
+export function levels(runs) {
+  const t = new Thrift();
+  for (const [n, level] of runs) t.varint(BigInt(n) << 1n).byte(level);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(t.b.length);
+  return Buffer.concat([length, Buffer.from(t.b)]);
 }

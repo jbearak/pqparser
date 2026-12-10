@@ -392,7 +392,8 @@ const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function fromHex(h: string): Uint8Array {
-  return Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
+  // Into a plain Uint8Array: a statistic may be megabytes.
+  return new Uint8Array(Buffer.from(h, "hex"));
 }
 
 /** A variable from the footer (1.1.0's `variable_json` and `chunks_json`). */
