@@ -42,8 +42,8 @@ function overworkedWhy(allowed: number): string {
 /** One instance of the module, reading one file. */
 export class Core {
   private readonly x: Exports;
-  /** What `read` threw during the current call. */
-  private failed?: unknown;
+  /** What `read` threw during the current call (boxed: it may throw `undefined`). */
+  private failed?: { cause: unknown };
   /** Why the instance stopped, once it has. */
   private stopped?: string;
 
@@ -55,7 +55,7 @@ export class Core {
             read(new Uint8Array(this.x.memory.buffer, ptr >>> 0, len >>> 0), offset);
             return 0;
           } catch (e) {
-            this.failed = e;
+            this.failed = { cause: e };
             return 1;
           }
         },
@@ -102,7 +102,9 @@ export class Core {
     // An allocation refused, which the module took as an error.
     const refused = this.x.pq_refused() >>> 0;
     const overworked = this.x.pq_overworked();
-    if (this.failed !== undefined) throw dtaError("DTA_IO", "reading the file failed", this.failed);
+    // Set by `host_read` during `f`, which TypeScript does not see.
+    const failed = this.failed as { cause: unknown } | undefined;
+    if (failed) throw dtaError("DTA_IO", "reading the file failed", failed.cause);
     if (pointer) return r >>> 0;
     // -1: the file is damaged; -2: a column cannot be read as asked; -3:
     // the file is larger than the module reads (src/lib.rs).

@@ -595,6 +595,19 @@ test("a footer that gives a field twice is refused, not read as one reader or an
   const nested = (t) => t.struct(100, (t) => deep(t, 60));
   pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: nested }));
   assert.match(thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: nested, footer: (t) => t.i64(3, 2) }))).message, /gives field 3 of a struct twice/);
+  // A read of the footer that fails once is an error, not a footer left unchecked.
+  const b = parquet({ rows: 2, body: TWO, footer: (t) => t.i64(3, 2) });
+  const footerAt = b.length - 8 - b.readUInt32LE(b.length - 8);
+  let failed = false;
+  const once = (into, at) => {
+    if (at === footerAt && !failed) {
+      failed = true;
+      // Nothing to show for it, even: the module took that as no error.
+      throw undefined;
+    }
+    into.set(b.subarray(at, at + into.length));
+  };
+  assert.equal(thrown(() => new pq.ParquetReader(once, b.length)).code, "DTA_IO");
 });
 
 test("a repeated INT96 field does not stop a read of another INT96 column", () => {

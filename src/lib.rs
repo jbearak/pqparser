@@ -892,6 +892,11 @@ fn with_offset_indexes(file: &Host, meta: ParquetMetaData) -> ParquetMetaData {
 
 /// The file's footer as bytes.
 fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
+    Ok(footer_read(file)?.to_vec())
+}
+
+/// The file's footer, as the file gives it.
+fn footer_read(file: &Host) -> Result<Bytes, String> {
     if file.len < 12 {
         return Err("the file is too short to be Parquet".into());
     }
@@ -903,22 +908,22 @@ fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
     if n + 8 > file.len {
         return Err("the footer's length runs past the start of the file".into());
     }
-    Ok(file.get_bytes(file.len - 8 - n, n as usize).map_err(|e| e.to_string())?.to_vec())
+    file.get_bytes(file.len - 8 - n, n as usize).map_err(|e| e.to_string())
 }
 
 /// The footer, and the offset indexes when there are any and they read.
 fn load(file: &Host) -> Result<Loaded, Fail> {
     reserve_for_footer(file);
     // The footer as the file has it, walked before it is decoded and let
-    // go; a footer that does not read gives arrow-rs's error, below.
-    let repeats = footer_bytes(file).ok().map(|footer| repeated_field(&footer));
+    // go; a footer that does not read gives arrow-rs's error first, below.
+    let repeats = footer_read(file).map(|footer| repeated_field(&footer));
     let loaded = mend(file)?;
-    match repeats {
-        Some(Some(Some(id))) => {
+    match repeats? {
+        Some(Some(id)) => {
             return Err(format!("the footer gives field {id} of a struct twice, which Parquet readers read differently").into())
         }
-        Some(None) => return Err("the footer could not be checked for fields given twice".into()),
-        _ => {}
+        None => return Err("the footer could not be checked for fields given twice".into()),
+        Some(None) => {}
     }
     check_layout(&loaded.meta)?;
     Ok(loaded)
