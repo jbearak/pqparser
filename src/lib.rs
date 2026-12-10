@@ -1394,7 +1394,13 @@ fn arrow_fields(o: &mut String, text: &str) {
         // As arrow-rs reads it, then as Arrow's legacy framing (a 4-byte
         // length and no continuation marker), which pyarrow writes with
         // `use_legacy_format=True` and reads.
-        schema_of(&bytes).or_else(|e| if bytes.len() > 4 { schema_of(&bytes[4..]).map_err(|_| e) } else { Err(e) })
+        schema_of(&bytes).or_else(|e| {
+            let len = bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+            match len {
+                Some(n) if n > 0 && n <= bytes.len() - 4 => schema_of(&bytes[4..4 + n]).map_err(|_| e),
+                _ => Err(e),
+            }
+        })
     });
     match fields {
         Ok(schema) => {

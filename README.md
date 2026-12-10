@@ -196,8 +196,8 @@ file: the columns a read gives back are allocated in JavaScript before
 any is read. `readColumns` without a `count` asks for every row the row
 groups claim, and a few bytes can claim 2^31 − 1 rows (a column of nulls
 is one run of levels), so a caller of files it does not trust reads in
-windows, as table-viewer does. A read of more rows than JavaScript can
-hold is `DTA_TOO_LARGE`, and the calls a read makes to the module are
+windows, as table-viewer does. Output columns longer than JavaScript
+can hold are `DTA_TOO_LARGE`, and the calls a read makes to the module are
 planned one at a time, so rows that are only claimed fail at the first
 call rather than filling the heap.
 

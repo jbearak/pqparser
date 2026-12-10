@@ -950,6 +950,16 @@ impl<R: ChunkReader> Iterator for SerializedPageReader<R> {
     }
 }
 
+/// pqparser: a dictionary page only before the chunk's first data page.
+/// One after a data page changed the values a full read gives the rows
+/// after it, while a read that skipped to them kept the first dictionary.
+fn dictionary_first(header: &PageHeader, data_pages: usize) -> Result<()> {
+    if header.r#type == PageType::DICTIONARY_PAGE && data_pages > 0 {
+        return Err(general_err!("a dictionary page follows a data page"));
+    }
+    Ok(())
+}
+
 fn verify_page_header_len(header_len: usize, remaining_bytes: u64) -> Result<()> {
     if header_len as u64 > remaining_bytes {
         return Err(eof_err!("Invalid page header"));
@@ -1001,6 +1011,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         *remaining -= header_len as u64;
                         header
                     };
+                    dictionary_first(&header, *page_index)?;
                     verify_page_size(
                         header.compressed_page_size,
                         header.uncompressed_page_size,
@@ -1164,6 +1175,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
             } => {
                 let mut deferred = None;
                 if let Some(buffered_header) = next_page_header.take() {
+                    dictionary_first(&buffered_header, *page_index)?;
                     verify_page_size(
                         buffered_header.compressed_page_size,
                         buffered_header.uncompressed_page_size,
@@ -1189,6 +1201,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         *require_dictionary,
                     )?;
                     verify_page_header_len(header_len, *remaining_bytes)?;
+                    dictionary_first(&header, *page_index)?;
                     verify_page_size(
                         header.compressed_page_size,
                         header.uncompressed_page_size,

@@ -163,7 +163,9 @@ test("a file written over in place after it was opened is DTA_IO, not the new fi
   try {
     const path = join(dir, "x.parquet");
     const a = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
-    const b = old.writeParquet({ variables: [{ name: "b", type: "float", values: [3.5, 4.5] }] });
+    // The same size, so only the modification time tells.
+    const b = old.writeParquet({ variables: [{ name: "b", type: "long", values: [3, 4] }] });
+    assert.equal(a.length, b.length);
     // A rename or chmod changes no byte, and reads go on.
     writeFileSync(path, a);
     const kept = pqNode.openParquetFile(path);
@@ -176,7 +178,7 @@ test("a file written over in place after it was opened is DTA_IO, not the new fi
       const fd = byFd ? openSync(path, "r") : undefined;
       const r = pqNode.openParquetFile(byFd ? fd : path);
       writeFileSync(path, b);
-      // Before, the float's bits were read as the int32 column: 1080033280, 1083179008.
+      // Before, the new file's values were read under the old file's column.
       assert.throws(() => r.readRows(0, 2), (e) => e.code === "DTA_IO" && /changed/.test(e.cause.message));
       r.close();
       if (byFd) closeSync(fd);

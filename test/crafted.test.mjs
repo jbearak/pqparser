@@ -382,6 +382,48 @@ test("a whole read of rows a footer only claims stops at the first call, not out
   assert.match(run.stdout.trim(), /^DTA_(CORRUPT|TOO_LARGE)$/);
 });
 
+test("a V2 page whose num_rows is not its num_values reads the same whole and in a window", () => {
+  // Two V2 pages of 10 values, each saying it holds 5 rows. Skipping went by
+  // num_rows and reading by num_values, so a window from row 5 began at 200.
+  const ints = (a) => Buffer.from(Int32Array.from(a).buffer);
+  const v2 = (t, values, rows) => t.struct(8, (t) => t.i32(1, values).i32(2, 0).i32(3, rows).i32(4, 0).i32(5, 0).i32(6, 0).head(7, 2));
+  const second = ints(Array.from({ length: 10 }, (_, i) => 200 + i));
+  const head = new Thrift().i32(1, 3).i32(2, second.length).i32(3, second.length);
+  v2(head, 10, 5);
+  const f = parquet({ rows: 20, body: ints(Array.from({ length: 10 }, (_, i) => 100 + i)), typeWire: 6, header: (t) => v2(t, 10, 5), after: Buffer.concat([head.end(), second]) });
+  const r = pq.openParquet(f);
+  const whole = [...r.readColumns([0])[0].values];
+  assert.deepEqual(whole.slice(5, 15), [105, 106, 107, 108, 109, 200, 201, 202, 203, 204]);
+  assert.deepEqual([...r.readColumns([0], { start: 5, count: 10 })[0].values], whole.slice(5, 15));
+  assert.deepEqual(r.readRowsAt([5, 14]).map((row) => row[0]), [105, 204]);
+});
+
+test("a dictionary page after a data page is refused, not read one way whole and another in a window", () => {
+  // Dictionary {a, b}, a data page, dictionary {x, y}, a data page: a whole
+  // read gave x, y for rows 8 to 15 and a window of them gave a, b.
+  const dictionary = (words) => {
+    const body = Buffer.concat(words.map((w) => Buffer.concat([Buffer.from([w.length, 0, 0, 0]), Buffer.from(w)])));
+    const h = new Thrift().i32(1, 2).i32(2, body.length).i32(3, body.length);
+    h.struct(7, (t) => t.i32(1, words.length).i32(2, 0));
+    return Buffer.concat([h.end(), body]);
+  };
+  const indices = Buffer.from([1, 3, 0b10101010]); // bit width 1, eight values 0, 1, 0, 1...
+  const data = () => {
+    const h = new Thrift().i32(1, 0).i32(2, indices.length).i32(3, indices.length);
+    h.struct(5, (t) => t.i32(1, 8).i32(2, 8).i32(3, 3).i32(4, 3));
+    return Buffer.concat([h.end(), indices]);
+  };
+  const ab = Buffer.from([1, 0, 0, 0, 0x61, 1, 0, 0, 0, 0x62]);
+  const s = [{ name: "s", type: BYTE_ARRAY, rep: 0, ct: 0 }];
+  const r = pq.openParquet(parquet({ rows: 16, schema: s, dictionary: true, values: 2, body: ab, after: Buffer.concat([data(), dictionary(["x", "y"]), data()]) }));
+  for (const range of [undefined, { start: 8, count: 8 }]) {
+    assert.equal(thrown(() => r.readColumns([0], range)).code, "DTA_CORRUPT");
+  }
+  // One dictionary, first, still reads.
+  const one = pq.openParquet(parquet({ rows: 16, schema: s, dictionary: true, values: 2, body: ab, after: Buffer.concat([data(), data()]) }));
+  assert.deepEqual(one.readColumns([0], { start: 8, count: 8 })[0].values, ["a", "b", "a", "b", "a", "b", "a", "b"]);
+});
+
 test("a read of more rows than JavaScript can hold is DTA_TOO_LARGE, not a bare RangeError", () => {
   // Text columns come back in an Array, which holds at most 2^32 - 1.
   const r = pq.openParquet(parquet({ rows: 2 ** 31 - 1, groups: 3, body: Buffer.alloc(4), values: 1, schema: [{ name: "s", type: BYTE_ARRAY, rep: 0 }] }));
