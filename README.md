@@ -183,6 +183,10 @@ its size:
   that decode it. For a column that does not repeat, each header is
   checked as arrow-rs reads it: a V2 page whose rows are not its values,
   or a dictionary page after a data page, is an error.
+- A footer in which a struct gives the same field twice is refused.
+  Readers take different copies (arrow-rs the first of two schema
+  lists, pyarrow the last), so one file would read as different
+  columns in each.
 - Mending a footer (see above) decodes it at most 8 times its size and
   16 MiB more in all; past that the footer is refused with arrow-rs's
   error.

@@ -189,7 +189,7 @@ test("a file written over in place after it was opened is DTA_IO, not the new fi
 });
 
 test("a read that fails while opening is DTA_IO, the last one included", () => {
-  // Opening reads the last 8 bytes three times, the third outside the
+  // Opening reads the last 8 bytes four times, the fourth outside the
   // module; a ReadAt that throws there gave its own error, with no code.
   const bytes = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
   const tails = (fail) => {
@@ -199,8 +199,8 @@ test("a read that fails while opening is DTA_IO, the last one included", () => {
       into.set(bytes.subarray(offset, offset + into.length));
     };
   };
-  for (const fail of [1, 2, 3]) {
+  for (const fail of [1, 2, 3, 4]) {
     assert.throws(() => new pq.ParquetReader(tails(fail), bytes.length), (e) => e.code === "DTA_IO" && e.cause.message === "the disk went away", `tail read ${fail}`);
   }
-  new pq.ParquetReader(tails(4), bytes.length).close();
+  new pq.ParquetReader(tails(5), bytes.length).close();
 });

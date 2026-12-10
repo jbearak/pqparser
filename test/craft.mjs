@@ -89,6 +89,7 @@ export const BROTLI = 4;
  * - `type`: every chunk's physical type; `codec`;
  * - `dictionary`: the page is a dictionary page of `values` values;
  * - `uncompressed`, `values`: the page header's sizes and value count;
+ *   `chunkUncompressed`: each chunk's uncompressed size (default its bytes);
  * - `header(t)`: more page header fields; `footer(t)`: more footer fields;
  *   `chunkMeta(t)`: more fields of each chunk's ColumnMetaData (after field 11);
  * - `kv`: key-value metadata; `rowGroup`: false for none; `groups`: how many
@@ -146,7 +147,7 @@ export function parquet(o) {
               t.i32(1, o.type ?? leaf.type ?? INT32);
               t.list(2, 5, [0, 3], (t, e) => t.zigzag(e));
               t.list(3, 8, [leaf.name], (t, s) => t.bytes(s));
-              t.i32(4, o.codec ?? 0).i64(5, rows).i64(6, page.length).i64(7, size);
+              t.i32(4, o.codec ?? 0).i64(5, rows).i64(6, o.chunkUncompressed ?? page.length).i64(7, size);
               t.i64(9, start);
               if (o.dictionary) t.i64(11, start);
               o.chunkMeta?.(t);

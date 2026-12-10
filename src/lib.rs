@@ -910,8 +910,97 @@ fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
 fn load(file: &Host) -> Result<Loaded, Fail> {
     reserve_for_footer(file);
     let loaded = mend(file)?;
+    // The footer as the file has it (`mend` keeps only a mended one).
+    if let Some(id) = repeated_field(&footer_bytes(file)?) {
+        return Err(format!("the footer gives field {id} of a struct twice, which Parquet readers read differently").into());
+    }
     check_layout(&loaded.meta)?;
     Ok(loaded)
+}
+
+/// A field id that some struct of the footer gives more than once, or
+/// `None`. arrow-rs takes the first of two schema lists and pyarrow the
+/// last, so one file would read as different columns in each.
+fn repeated_field(footer: &[u8]) -> Option<i16> {
+    let mut t = Thrift { b: footer, at: 0 };
+    t.repeated_in(12, 0).unwrap_or(None)
+}
+
+impl Thrift<&[u8]> {
+    /// Skip a value of type `ty`, as `skip` does, and give a field id that
+    /// a struct within it repeats. `None` when the bytes do not read; the
+    /// footer read already, so the walk only stops there.
+    fn repeated_in(&mut self, ty: u8, depth: usize) -> Option<Option<i16>> {
+        if depth > 64 {
+            return None;
+        }
+        match ty {
+            9 | 10 => {
+                let x = self.byte()?;
+                let n = if x >> 4 == 15 { self.varint()? } else { u64::from(x >> 4) };
+                if !matches!(x & 0x0f, 9..=12) {
+                    // No structs inside: skipped as `skip` does.
+                    for _ in 0..n {
+                        self.skip(x & 0x0f, false, depth + 1)?;
+                    }
+                    return Some(None);
+                }
+                for _ in 0..n {
+                    if let Some(id) = self.repeated_in(x & 0x0f, depth + 1)? {
+                        return Some(Some(id));
+                    }
+                }
+                Some(None)
+            }
+            11 => {
+                let n = self.varint()?;
+                if n > 0 {
+                    let kv = self.byte()?;
+                    for _ in 0..n {
+                        for ty in [kv >> 4, kv & 0x0f] {
+                            if let Some(id) = self.repeated_in(ty, depth + 1)? {
+                                return Some(Some(id));
+                            }
+                        }
+                    }
+                }
+                Some(None)
+            }
+            12 => {
+                // A struct's fields (the footer is one, from its first byte).
+                let (mut last, mut low, mut high) = (0i16, 0u64, Vec::new());
+                while let Some((id, t)) = self.field(&mut last)? {
+                    let fresh = match u32::try_from(id) {
+                        Ok(k) if k < 64 => {
+                            let bit = 1u64 << k;
+                            let fresh = low & bit == 0;
+                            low |= bit;
+                            fresh
+                        }
+                        _ => match high.binary_search(&id) {
+                            Ok(_) => false,
+                            Err(at) => {
+                                high.insert(at, id);
+                                true
+                            }
+                        },
+                    };
+                    if !fresh {
+                        return Some(Some(id));
+                    }
+                    if matches!(t, 9..=12) {
+                        if let Some(id) = self.repeated_in(t, depth + 1)? {
+                            return Some(Some(id));
+                        }
+                    } else {
+                        self.skip(t, true, depth + 1)?;
+                    }
+                }
+                Some(None)
+            }
+            _ => self.skip(ty, false, depth).map(|_| None),
+        }
+    }
 }
 
 /// Grow the module's memory once by about what decoding the footer takes:
@@ -2267,7 +2356,9 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
             .iter()
             .enumerate()
             .map(|(k, f)| match physical(&state.meta, k) {
-                Some(parquet::basic::Type::INT96) => {
+                // Only a timestamp: a repeated INT96 field is a list, which
+                // this schema could not give it, and is not read here.
+                Some(parquet::basic::Type::INT96) if matches!(f.data_type(), DataType::Timestamp(..)) => {
                     Arc::new(f.as_ref().clone().with_data_type(DataType::Timestamp(ArrowUnit::Second, None)))
                 }
                 _ => f.clone(),
