@@ -600,6 +600,8 @@ fn reserve_for_footer(file: &Host) {
 /// 4 s at 55 KB, 19 s at 300 KB.
 struct Mending {
     left: usize,
+    /// Whether a charge did not fit.
+    spent: bool,
 }
 
 impl Mending {
@@ -612,14 +614,19 @@ impl Mending {
     /// Take `n` bytes from what is left, or `None` (and nothing left) when they are not.
     fn charge(&mut self, n: usize) -> Option<()> {
         match self.left.checked_sub(n) {
-            Some(left) => self.left = left,
-            None => self.left = 0,
+            Some(left) => {
+                self.left = left;
+                Some(())
+            }
+            None => {
+                self.spent = true;
+                None
+            }
         }
-        (self.left > 0 || n == 0).then_some(())
     }
 
     fn spent(&self) -> bool {
-        self.left == 0
+        self.spent
     }
 }
 
@@ -633,7 +640,7 @@ fn mend(file: &Host) -> Result<Loaded, Fail> {
         Err(e) => Some(e.to_string()),
     };
     let mut footer = footer_bytes(file).map_err(|f| e.clone().unwrap_or(f))?;
-    let mut work = Mending { left: footer.len().saturating_mul(8).saturating_add(16 << 20) };
+    let mut work = Mending { left: footer.len().saturating_mul(8).saturating_add(16 << 20), spent: false };
     // arrow-rs refuses some footers other readers take; each is mended and
     // the footer read again, while the mending may decode more.
     let mut ignored = Vec::new();
@@ -1035,6 +1042,7 @@ fn drop_misfits(footer: &[u8], name: &str, e: &str, work: &mut Mending) -> Optio
         }
     };
     let first = |k: usize| (0..k).collect::<Vec<usize>>();
+    work.charge(footer.len())?;
     let (_, n) = drop_annotation(footer, name, &[])?;
     fixed(work, &first(n))?;
     // Dropping the first `lo` leaves the error; dropping the first `hi` changes it.
