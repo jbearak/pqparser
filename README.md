@@ -159,9 +159,28 @@ its size:
   skipped a list of booleans without reading it, and bytes past the end
   of a page header without noticing, so a few bytes claiming billions of
   elements would keep it busy for hours.
-- Offset indexes are left out when they add up to more than 64 MiB.
+- A read may decompress, and allocate, 256 MiB, 64 bytes more per value
+  it asks for, 64 more per byte of pages it reads from the file, and 8
+  more per byte of text it gives back; more stops the reader with
+  `DTA_TOO_LARGE`. A page of a hundred bytes can inflate to 64 MiB, and
+  a 2,048-row window over 2,048 row groups of such pages took a minute.
+  Real files use a quarter of it at most (see `crafted.test.mjs`).
+- Column chunks that share bytes of the file are refused (each would be
+  decoded again for every chunk that holds it), and so are row groups of
+  negative rows or of more than 2^31 − 1 (arrow-rs counts rows in 32 bits
+  in wasm, and read such row groups wrong).
+- Offset indexes are left out when they add up to more than 64 MiB, or
+  when one lists pages out of order, overlapping or outside their chunk.
+- Mending a footer (see above) decodes it at most 8 times its size and
+  16 MiB more in all; past that the footer is refused with arrow-rs's
+  error.
+- Page headers are read from a 64 KiB window of the file kept between
+  pages, not a buffer of their own each, so a read over many small pages
+  reads each byte about once.
 - Pages that hold fewer values than the footer says are an error, not
   rows of zeros.
+- `openParquetFile` opens a path without waiting (a named pipe would wait
+  for a writer) and refuses what is not a regular file.
 
 ## Build and test
 
@@ -190,16 +209,22 @@ The tests (node:test, `test/`):
   profile's labels, formats and value label sets.
 - `replay.test.mjs`: table-viewer's own calls, in its order, from opening
   by file descriptor (and from bytes) to closing, against both readers.
-- `api.test.mjs`: options, error codes and classes, brotli, missing values.
+- `api.test.mjs`: options, error codes and classes, brotli, missing
+  values, named pipes.
 - `damaged.test.mjs`: truncated files, garbage, cut footers, and a
   thousand files with bytes changed.
 - `crafted.test.mjs`: files written byte by byte (`craft.mjs`) to make
   the reader allocate, spin or scan without bound: pages and dictionaries
-  that claim gigabytes, gzip and brotli bombs, lists of phantom elements,
-  shared offset indexes, short pages, and very wide schemas.
+  that claim gigabytes, gzip and brotli bombs, row groups of pages that
+  inflate a million times, lists of phantom elements, shared column
+  chunks and offset indexes, row groups past 2^31 rows, short pages,
+  thousands of tiny pages, footers that take long mending, statistics of
+  megabytes, and very wide schemas; and files from 1.1.0 that compress
+  well, read within the work allowed.
 - `corpus.test.mjs`: Apache's parquet-testing corpus (70 files, see
   `test/fixtures/parquet-testing/README.md`) against what pyarrow reads
-  from it (`scripts/expected.py`), with the exceptions listed in the test.
+  from it (`scripts/expected.py`), with the exceptions listed in the
+  test; and every fixture that gives offset indexes keeps them.
 
 The fixtures are dta-parser's `compat/parquet` files (commit 0ab136d;
 see `test/fixtures/README.md`) and Apache's parquet-testing files

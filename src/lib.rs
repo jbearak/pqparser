@@ -10,8 +10,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::io::{BufReader, Read};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -48,18 +48,86 @@ const PER_BYTE: usize = 16;
 const CEILING: usize = 1 << 31;
 
 impl Budget {
-    fn fits(more: usize) -> bool {
+    /// Whether `more` bytes may be held, and `work` more allocated by this read.
+    fn fits(more: usize, work: usize) -> bool {
         let fits = LIVE.load(Relaxed).saturating_add(more) <= LIMIT.load(Relaxed);
         if !fits {
             REFUSED.store(more.max(1), Relaxed);
         }
-        fits
+        fits && Work::fits(work)
+    }
+}
+
+/// The work one read may do, as bytes allocated while it runs: arrow-rs
+/// decompresses each page into a block of the size its header gives, so a
+/// page of a hundred bytes can ask for 64 MiB, and a read of 2,048 row
+/// groups of such pages took a minute. A read may allocate `WORK_FLOOR`
+/// bytes, `WORK_PER_VALUE` more per value asked for, `WORK_PER_BYTE` more
+/// per byte of pages it reads from the file, and `WORK_PER_TEXT` more per
+/// byte of text or bytes it gives back (long text compresses far, and the
+/// module's budget bounds what a read gives back); past that an allocation
+/// fails, which stops the module, as the budget does. 64 a byte read is
+/// well under what gzip (1,000 to 1), zstd and brotli (far more) inflate
+/// to, and over what most data compresses by.
+struct Work;
+
+static METERED: AtomicBool = AtomicBool::new(false);
+static WORK_DONE: AtomicU64 = AtomicU64::new(0);
+static WORK_ALLOWED: AtomicU64 = AtomicU64::new(0);
+static OVERWORKED: AtomicU64 = AtomicU64::new(0);
+
+const WORK_FLOOR: u64 = 256 << 20;
+const WORK_PER_VALUE: u64 = 64;
+const WORK_PER_BYTE: u64 = 64;
+const WORK_PER_TEXT: u64 = 8;
+
+impl Work {
+    fn fits(more: usize) -> bool {
+        if !METERED.load(Relaxed) {
+            return true;
+        }
+        let done = WORK_DONE.fetch_add(more as u64, Relaxed) + more as u64;
+        let allowed = WORK_ALLOWED.load(Relaxed);
+        if done > allowed {
+            OVERWORKED.store(allowed.max(1), Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// The bytes of pages read from the file, which allow more work.
+    fn read(bytes: usize) {
+        Work::allow((bytes as u64).saturating_mul(WORK_PER_BYTE));
+    }
+
+    fn allow(bytes: u64) {
+        if METERED.load(Relaxed) {
+            WORK_ALLOWED.fetch_add(bytes, Relaxed);
+        }
+    }
+}
+
+/// The meter, running from `start` until dropped.
+struct Meter;
+
+impl Meter {
+    fn start(values: u64) -> Meter {
+        WORK_DONE.store(0, Relaxed);
+        WORK_ALLOWED.store(WORK_FLOOR.saturating_add(values.saturating_mul(WORK_PER_VALUE)), Relaxed);
+        METERED.store(true, Relaxed);
+        Meter
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        METERED.store(false, Relaxed);
     }
 }
 
 unsafe impl GlobalAlloc for Budget {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if !Budget::fits(layout.size()) {
+        if !Budget::fits(layout.size(), layout.size()) {
             return std::ptr::null_mut();
         }
         let p = System.alloc(layout);
@@ -70,7 +138,7 @@ unsafe impl GlobalAlloc for Budget {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if !Budget::fits(layout.size()) {
+        if !Budget::fits(layout.size(), layout.size()) {
             return std::ptr::null_mut();
         }
         let p = System.alloc_zeroed(layout);
@@ -85,8 +153,23 @@ unsafe impl GlobalAlloc for Budget {
         LIVE.fetch_sub(layout.size(), Relaxed);
     }
 
-    // `realloc` is GlobalAlloc's: a new block, the old copied and freed, so
-    // both count while both are held.
+    /// dlmalloc's, which grows a block in place when it can. The budget
+    /// counts both blocks, as dlmalloc may need both; the work, what it grew by.
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let old = layout.size();
+        if new_size > old && !Budget::fits(new_size, new_size - old) {
+            return std::ptr::null_mut();
+        }
+        let q = System.realloc(p, layout, new_size);
+        if !q.is_null() {
+            if new_size > old {
+                LIVE.fetch_add(new_size - old, Relaxed);
+            } else {
+                LIVE.fetch_sub(old - new_size, Relaxed);
+            }
+        }
+        q
+    }
 }
 
 #[global_allocator]
@@ -110,19 +193,66 @@ struct Host {
 struct HostRead {
     at: u64,
     end: u64,
+    /// The file's length.
+    len: u64,
+}
+
+/// The bytes of the file last read for page headers, where they start, and
+/// how many of them were read: arrow-rs reads each page's header through a
+/// reader of its own, so a buffer per reader read 64 KiB a page (12 GB for
+/// a window of 200,000 pages of a 4 MB file). Headers that follow one
+/// another are read from it. Each refill takes twice what was read from the
+/// last, from `WINDOW_MIN` to `WINDOW` bytes: columns read in turn, a page
+/// each, take a few dozen bytes a header, not 64 KiB.
+struct Window {
+    start: u64,
+    bytes: Vec<u8>,
+    used: u64,
+}
+
+/// The most and least bytes a window holds.
+const WINDOW: u64 = 64 << 10;
+const WINDOW_MIN: u64 = 64;
+
+thread_local! {
+    static WINDOW_CACHE: RefCell<Window> = const { RefCell::new(Window { start: 0, bytes: Vec::new(), used: WINDOW }) };
 }
 
 impl Read for HostRead {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // In u64: a file can be larger than wasm32's usize holds.
-        let n = (buf.len() as u64).min(self.end - self.at) as usize;
-        if n > 0 {
+        let n = (buf.len() as u64).min(self.end.saturating_sub(self.at)) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        // A read larger than a window (a long field) goes straight to the file.
+        if n as u64 >= WINDOW {
             if unsafe { host_read(buf.as_mut_ptr(), n, self.at as f64) } != 0 {
                 return Err(std::io::Error::other("reading the file failed"));
             }
             self.at += n as u64;
+            return Ok(n);
         }
-        Ok(n)
+        WINDOW_CACHE.with(|w| {
+            let mut w = w.borrow_mut();
+            let held = w.start..w.start + w.bytes.len() as u64;
+            if !held.contains(&self.at) {
+                let take = (2 * w.used).clamp(WINDOW_MIN, WINDOW).min(self.len - self.at) as usize;
+                w.used = 0;
+                w.bytes.resize(take, 0);
+                if unsafe { host_read(w.bytes.as_mut_ptr(), take, self.at as f64) } != 0 {
+                    w.bytes.clear();
+                    return Err(std::io::Error::other("reading the file failed"));
+                }
+                w.start = self.at;
+            }
+            let from = (self.at - w.start) as usize;
+            let k = n.min(w.bytes.len() - from);
+            buf[..k].copy_from_slice(&w.bytes[from..from + k]);
+            w.used += k as u64;
+            self.at += k as u64;
+            Ok(k)
+        })
     }
 }
 
@@ -133,13 +263,13 @@ impl Length for Host {
 }
 
 impl ChunkReader for Host {
-    type T = BufReader<HostRead>;
+    type T = HostRead;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
         // arrow-rs reads page headers so (and the footer's last 8 bytes): a
         // header that runs on is cut off at `MAX_HEADER`, not read to the end.
         let end = self.len.min(start.saturating_add(MAX_HEADER));
-        Ok(BufReader::with_capacity(64 << 10, HostRead { at: start.min(end), end }))
+        Ok(HostRead { at: start.min(end), end, len: self.len })
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
@@ -149,6 +279,7 @@ impl ChunkReader for Host {
                 start + length as u64
             )));
         }
+        Work::read(length);
         let mut v = vec![0u8; length];
         if length > 0 && unsafe { host_read(v.as_mut_ptr(), length, start as f64) } != 0 {
             return Err(parquet::errors::ParquetError::General("reading the file failed".into()));
@@ -205,12 +336,19 @@ fn result(bytes: Vec<u8>) {
     RESULT.with(|r| *r.borrow_mut() = bytes);
 }
 
-/// An error: its message, and -1 (the file is damaged) or -2 (the column cannot be read so).
+/// An error: its message, and -1 (the file is damaged), -2 (the column
+/// cannot be read so) or -3 (the file is larger than this reader reads).
 struct Fail(f64, String);
 
 impl From<String> for Fail {
     fn from(message: String) -> Self {
         Fail(-1.0, message)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(message: &str) -> Self {
+        Fail(-1.0, message.to_string())
     }
 }
 
@@ -279,9 +417,9 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
             });
             0.0
         }
-        Err(e) => {
-            result(e.into_bytes());
-            -1.0
+        Err(Fail(code, message)) => {
+            result(message.into_bytes());
+            code
         }
     }
 }
@@ -311,6 +449,86 @@ fn offset_indexes_fit(meta: &ParquetMetaData) -> bool {
     lo <= hi && hi.saturating_sub(lo) <= MAX_INDEX_SPAN && all <= MAX_INDEX_SPAN
 }
 
+/// Whether every offset index lists its chunk's pages in order, apart and
+/// within the chunk, from its first row: arrow-rs reads the pages where
+/// they say, so an index that named one page many times would have it
+/// decoded many times.
+fn offset_indexes_sound(meta: &ParquetMetaData) -> bool {
+    let Some(index) = meta.page_index() else { return true };
+    for (g, rg) in meta.row_groups().iter().enumerate() {
+        for (c, chunk) in rg.columns().iter().enumerate() {
+            let Some(oi) = index.offset_index(g, c) else { continue };
+            let Some((start, end)) = chunk_range(chunk) else { return false };
+            let (mut at, mut row) = (start, -1i64);
+            for (k, p) in oi.page_locations().iter().enumerate() {
+                let first = if k == 0 { p.first_row_index == 0 } else { p.first_row_index > row };
+                let size = i64::from(p.compressed_page_size);
+                if !first || p.first_row_index >= rg.num_rows() || size <= 0 || p.offset < at || p.offset.saturating_add(size) > end {
+                    return false;
+                }
+                (at, row) = (p.offset + size, p.first_row_index);
+            }
+        }
+    }
+    true
+}
+
+/// A column chunk's bytes, as arrow-rs reads them (`byte_range`, which
+/// panics where this is `None`): from its dictionary page, or else its first
+/// data page, to its compressed size further.
+fn chunk_range(c: &parquet::file::metadata::ColumnChunkMetaData) -> Option<(i64, i64)> {
+    let start = c.dictionary_page_offset().unwrap_or(c.data_page_offset());
+    let size = c.compressed_size();
+    (start >= 0 && size >= 0).then(|| (start, start.saturating_add(size)))
+}
+
+/// An error unless each row group's rows are 0 to `i32::MAX` (arrow-rs
+/// counts rows in usize and isize, 32 bits in wasm32: a row group of 2^31
+/// rows read none, and one of 3 * (2^31 - 1) read nulls for its last
+/// rows), and the column chunks share no bytes (each would be decoded again
+/// for every chunk that holds it).
+fn check_layout(meta: &ParquetMetaData) -> Result<(), Fail> {
+    let mut total = 0i64;
+    for (g, rg) in meta.row_groups().iter().enumerate() {
+        let rows = rg.num_rows();
+        if rows < 0 {
+            return Err(format!("row group {} has {rows} rows", g + 1).into());
+        }
+        if rows > i64::from(i32::MAX) {
+            return Err(Fail(-3.0, format!("row group {} has {rows} rows, more than the 2147483647 this reader reads", g + 1)));
+        }
+        total = total.saturating_add(rows);
+    }
+    if total > SAFE as i64 {
+        return Err(Fail(-3.0, format!("the file has {total} rows, more than JavaScript counts exactly")));
+    }
+    let mut ranges = Vec::new();
+    for (g, rg) in meta.row_groups().iter().enumerate() {
+        for (c, chunk) in rg.columns().iter().enumerate() {
+            let (start, end) =
+                chunk_range(chunk).ok_or_else(|| format!("row group {}'s column chunk {} has a negative offset or size", g + 1, c + 1))?;
+            if end > start {
+                ranges.push((start, end, g, c));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
+        let ((_, end, g, c), (start, _, h, d)) = (w[0], w[1]);
+        if start < end {
+            return Err(format!(
+                "row group {}'s column chunk {} and row group {}'s column chunk {} share bytes of the file",
+                g + 1,
+                c + 1,
+                h + 1,
+                d + 1
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// The footer alone: the offset indexes are read after, by `with_offset_indexes`.
 fn footer_only(r: ParquetMetaDataReader) -> ParquetMetaDataReader {
     r.with_column_index_policy(PageIndexPolicy::Skip).with_offset_index_policy(PageIndexPolicy::Skip)
@@ -327,8 +545,8 @@ fn with_offset_indexes(file: &Host, meta: ParquetMetaData) -> ParquetMetaData {
         .with_column_index_policy(PageIndexPolicy::Skip)
         .with_offset_index_policy(PageIndexPolicy::Optional);
     match r.read_page_indexes(file).and_then(|_| r.finish()) {
-        Ok(m) => m,
-        Err(_) => meta,
+        Ok(m) if offset_indexes_sound(&m) => m,
+        _ => meta,
     }
 }
 
@@ -349,7 +567,71 @@ fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
 }
 
 /// The footer, and the offset indexes when there are any and they read.
-fn load(file: &Host) -> Result<Loaded, String> {
+fn load(file: &Host) -> Result<Loaded, Fail> {
+    reserve_for_footer(file);
+    let loaded = mend(file)?;
+    check_layout(&loaded.meta)?;
+    Ok(loaded)
+}
+
+/// Grow the module's memory once by about what decoding the footer takes:
+/// grown in the small steps arrow-rs's allocations ask for, a footer of
+/// 240,000 row groups (61 MB) took 6.6 s to read, against 2.2 s so. Only
+/// for a footer the file holds: memory, once grown, stays.
+fn reserve_for_footer(file: &Host) {
+    if file.len < 12 {
+        return;
+    }
+    let Ok(tail) = file.get_bytes(file.len - 8, 8) else { return };
+    let n = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    if tail[4..] != *b"PAR1" || n + 8 > file.len {
+        return;
+    }
+    let n = n as usize;
+    let room = LIMIT.load(Relaxed).saturating_sub(LIVE.load(Relaxed)) / 2;
+    let mut v = Vec::<u8>::new();
+    if v.try_reserve_exact(n.saturating_mul(12).min(room)).is_err() {
+        REFUSED.store(0, Relaxed);
+    }
+}
+
+/// How many bytes of footer the mending may decode in all: 8 times the
+/// footer, and 16 MiB. Mending a footer of 64 names each on 64 columns took
+/// 4 s at 55 KB, 19 s at 300 KB.
+struct Mending {
+    left: usize,
+    /// Whether a charge did not fit.
+    spent: bool,
+}
+
+impl Mending {
+    /// The footer decoded, or `None` when the mending has decoded all it may.
+    fn decode(&mut self, footer: &[u8]) -> Option<Result<ParquetMetaData, String>> {
+        self.charge(footer.len())?;
+        Some(ParquetMetaDataReader::decode_metadata(footer).map_err(|e| e.to_string()))
+    }
+
+    /// Take `n` bytes from what is left; when they are not there, `None`, and the mending is spent.
+    fn charge(&mut self, n: usize) -> Option<()> {
+        match self.left.checked_sub(n) {
+            Some(left) => {
+                self.left = left;
+                Some(())
+            }
+            None => {
+                self.spent = true;
+                None
+            }
+        }
+    }
+
+    fn spent(&self) -> bool {
+        self.spent
+    }
+}
+
+/// The footer, read as arrow-rs reads it or else mended, and the offset indexes.
+fn mend(file: &Host) -> Result<Loaded, Fail> {
     let e = match footer_only(ParquetMetaDataReader::new()).parse_and_finish(file) {
         Ok(meta) if !zero_dictionary_offset(&meta) && !unknown_logical(&meta) => {
             return Ok(Loaded { meta: true_rows(with_offset_indexes(file, meta)), footer: None, ignored: Vec::new() })
@@ -358,15 +640,19 @@ fn load(file: &Host) -> Result<Loaded, String> {
         Err(e) => Some(e.to_string()),
     };
     let mut footer = footer_bytes(file).map_err(|f| e.clone().unwrap_or(f))?;
+    let mut work = Mending { left: footer.len().saturating_mul(8).saturating_add(16 << 20), spent: false };
     // arrow-rs refuses some footers other readers take; each is mended and
-    // the footer read again.
+    // the footer read again, while the mending may decode more.
     let mut ignored = Vec::new();
+    let mut first: Option<String> = None;
     let mut tries = 0;
     let mut meta = loop {
-        let e = match ParquetMetaDataReader::decode_metadata(&footer) {
-            Ok(meta) => break meta,
-            Err(e) => e.to_string(),
+        let e = match work.decode(&footer) {
+            Some(Ok(meta)) => break meta,
+            Some(Err(e)) => e,
+            None => return Err(first.unwrap_or_else(|| "the footer needs more mending than it may have".into()).into()),
         };
+        let first = first.get_or_insert_with(|| e.clone());
         tries += 1;
         let mended = if tries > 64 {
             None
@@ -379,7 +665,7 @@ fn load(file: &Host) -> Result<Loaded, String> {
             // INT32, TIMESTAMP on a FIXED_LEN_BYTE_ARRAY): the column is read
             // as its physical type, as parquet-testing's README asks. Only
             // the elements of that name whose annotation was refused.
-            let mended = drop_misfits(&footer, name, &e);
+            let mended = drop_misfits(&footer, name, &e, &mut work);
             if mended.is_some() {
                 ignored.push((name.to_string(), e.trim_start_matches("Parquet error: ").to_string()));
             }
@@ -389,7 +675,7 @@ fn load(file: &Host) -> Result<Loaded, String> {
             // where Parquet has bloom_filter_length): it is left out.
             drop_misfit_fields(&footer)
         };
-        footer = mended.ok_or(e)?;
+        footer = mended.ok_or_else(|| if work.spent() { first.clone() } else { e })?;
     };
     if zero_dictionary_offset(&meta) {
         footer = drop_misfit_fields(&footer).ok_or("a column chunk's dictionary page is at byte 0")?;
@@ -407,9 +693,12 @@ fn load(file: &Host) -> Result<Loaded, String> {
 
 /// The metadata with the file's rows the sum of its row groups' rows,
 /// where the footer says otherwise (parquet-rs 0.3 wrote 0): arrow-rs
-/// reads no more rows than the footer's count.
+/// reads no more rows than the footer's count. At most `i32::MAX`: arrow-rs
+/// makes its batches no larger than the count, cast to wasm32's usize, so
+/// 2^32 rows made batches of none. (The rows JavaScript counts are the
+/// row groups'.)
 fn true_rows(meta: ParquetMetaData) -> ParquetMetaData {
-    let rows: i64 = meta.row_groups().iter().map(|g| g.num_rows()).sum();
+    let rows = meta.row_groups().iter().fold(0i64, |n, g| n.saturating_add(g.num_rows())).clamp(0, i64::from(i32::MAX));
     let fm = meta.file_metadata();
     if fm.num_rows() == rows {
         return meta;
@@ -741,8 +1030,11 @@ fn drop_annotation(footer: &[u8], name: &str, which: &[usize]) -> Option<(Vec<u8
 /// `k`th alone changes the error, that is all; else each of the others is
 /// put back unless that brings the error back. The caller reads the footer
 /// again and mends whatever error is left.
-fn drop_misfits(footer: &[u8], name: &str, e: &str) -> Option<Vec<u8>> {
-    let fixed = |which: &[usize]| {
+fn drop_misfits(footer: &[u8], name: &str, e: &str, work: &mut Mending) -> Option<Vec<u8>> {
+    // Each try rewrites the footer and decodes it, charged before both;
+    // once the mending has spent all it may, every try fails at once.
+    let fixed = |work: &mut Mending, which: &[usize]| {
+        work.charge(footer.len())?;
         let (f, _) = drop_annotation(footer, name, which)?;
         match ParquetMetaDataReader::decode_metadata(&f) {
             Ok(_) => Some(f),
@@ -750,33 +1042,38 @@ fn drop_misfits(footer: &[u8], name: &str, e: &str) -> Option<Vec<u8>> {
         }
     };
     let first = |k: usize| (0..k).collect::<Vec<usize>>();
+    work.charge(footer.len())?;
     let (_, n) = drop_annotation(footer, name, &[])?;
-    fixed(&first(n))?;
+    fixed(work, &first(n))?;
     // Dropping the first `lo` leaves the error; dropping the first `hi` changes it.
     let (mut lo, mut hi) = (0, n);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
-        if fixed(&first(mid)).is_some() {
+        if fixed(work, &first(mid)).is_some() {
             hi = mid;
+        } else if work.spent() {
+            return None;
         } else {
             lo = mid;
         }
     }
-    if let Some(f) = fixed(&[hi - 1]) {
+    if let Some(f) = fixed(work, &[hi - 1]) {
         return Some(f);
     }
     let mut which = first(hi);
     // Each put back reads the footer again: past a few dozen, all stay dropped.
     if hi > 64 {
-        return fixed(&which);
+        return fixed(work, &which);
     }
     for j in (0..hi - 1).rev() {
         let fewer: Vec<usize> = which.iter().copied().filter(|&x| x != j).collect();
-        if fixed(&fewer).is_some() {
+        if fixed(work, &fewer).is_some() {
             which = fewer;
+        } else if work.spent() {
+            return None;
         }
     }
-    fixed(&which)
+    fixed(work, &which)
 }
 
 /// The footer without logical types arrow-rs does not know (Parquet's
@@ -831,9 +1128,12 @@ fn number(o: &mut String, x: f64) {
 }
 
 fn hex(o: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    o.reserve(bytes.len() * 2 + 2);
     o.push('"');
     for b in bytes {
-        let _ = write!(o, "{b:02x}");
+        o.push(DIGITS[usize::from(b >> 4)] as char);
+        o.push(DIGITS[usize::from(b & 15)] as char);
     }
     o.push('"');
 }
@@ -999,6 +1299,9 @@ pub extern "C" fn pq_meta() -> f64 {
             string(&mut o, why);
             o.push(']');
         }
+        // Whether chunks give offset indexes, and whether they were read (for tests).
+        let declared = meta.row_groups().iter().flat_map(|g| g.columns()).any(|c| c.offset_index_offset().is_some());
+        let _ = write!(o, "],\"offsetIndexes\":[{declared},{}", meta.page_index().is_some());
         o.push_str("],\"arrow\":");
         match arrow {
             Some(text) => arrow_fields(&mut o, text),
@@ -1481,6 +1784,31 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
     ArrowReaderMetadata::try_new(meta, options.with_schema(schema)).map_err(|e| e.to_string())
 }
 
+/// Rows per batch, at most: what a batch gives back allows more work (see
+/// `Work`), so a batch is kept to about `BATCH_BYTES` of values, as the
+/// footer gives their sizes, for its work to stay well within `WORK_FLOOR`
+/// before it is counted.
+const BATCH: u64 = 1 << 16;
+const BATCH_BYTES: u64 = 16 << 20;
+
+/// Rows per batch for a read of the top-level `fields` in row groups `groups`.
+fn batch_rows(meta: &ParquetMetaData, fields: &[usize], groups: &[usize]) -> u64 {
+    let descr = meta.file_metadata().schema_descr();
+    let mut per_row = 0u64;
+    for leaf in (0..descr.num_columns()).filter(|&l| fields.binary_search(&descr.get_column_root_idx(l)).is_ok()) {
+        let widest = groups
+            .iter()
+            .map(|&g| {
+                let rg = meta.row_group(g);
+                rg.column(leaf).uncompressed_size().max(0) as u64 / rg.num_rows().max(1) as u64
+            })
+            .max()
+            .unwrap_or(0);
+        per_row = per_row.saturating_add(widest);
+    }
+    (BATCH_BYTES / per_row.max(1)).clamp(1, BATCH)
+}
+
 /// Read the rows of `ranges` ([start, count], ascending and apart) of the
 /// top-level `fields`, each as `modes` says, in one pass, so that a page is
 /// decompressed once however many of its rows are asked for.
@@ -1503,18 +1831,21 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
         .collect();
     let (groups, select) = selection(&meta, ranges);
     if !groups.is_empty() && count > 0 {
+        let batch = batch_rows(&meta, fields, &groups).min(count);
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(state.file, arrow)
             .with_projection(ProjectionMask::roots(schema, fields.iter().copied()))
             .with_row_groups(groups)
             .with_row_selection(RowSelection::from(select))
-            .with_batch_size(count.clamp(1, 1 << 16) as usize)
+            .with_batch_size(batch as usize)
             // Skip the rows between those asked for: a mask would decode them.
             .with_row_selection_policy(RowSelectionPolicy::Selectors)
             .build()
             .map_err(|e| e.to_string())?;
         let mut at = 0;
+        let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
         for batch in reader {
             let batch = batch.map_err(|e| e.to_string())?;
+            let before = text(&outs);
             for (k, out) in outs.iter_mut().enumerate() {
                 let a = batch.column(k).as_ref();
                 let col = Column { name: names[k], ranges, at };
@@ -1524,6 +1855,7 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
                     Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
                 }
             }
+            Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
             at += batch.num_rows();
         }
         if at as u64 != count {
@@ -1577,7 +1909,7 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
         .with_projection(ProjectionMask::roots(descr, int96.iter().map(|&k| fields[k])))
         .with_row_groups(groups)
         .with_row_selection(RowSelection::from(select))
-        .with_batch_size(count.clamp(1, 1 << 16) as usize)
+        .with_batch_size(count.clamp(1, BATCH) as usize)
         // Skip the rows between those asked for: a mask would decode them.
         .with_row_selection_policy(RowSelectionPolicy::Selectors)
         .build()
@@ -1623,9 +1955,11 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
     // Little-endian f64s, read bytewise: the buffer need not be aligned.
     let f = |b: &[u8]| f64::from_le_bytes(b.try_into().expect("8 bytes")) as u64;
     let ranges: Vec<(u64, u64)> = std::slice::from_raw_parts(ranges, 16 * r).chunks(16).map(|p| (f(&p[..8]), f(&p[8..]))).collect();
+    let values = ranges.iter().map(|r| r.1).sum::<u64>().saturating_mul(n as u64);
     with_state(|state| {
         state.outs.clear();
         state.directory.clear();
+        let meter = Meter::start(values);
         let mut outs = match read(state, &fields, &modes, &ranges) {
             // Text that is not UTF-8: from now on, text is read as bytes and
             // each value that is not UTF-8 mended.
@@ -1636,6 +1970,7 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
             }
             r => r?,
         };
+        drop(meter);
         // The directory: per column, its kind and five (pointer, length)
         // pairs; lengths count elements.
         let p = |v: *const u8| v as usize as u32;
@@ -1691,6 +2026,18 @@ pub extern "C" fn pq_refused() -> usize {
     REFUSED.swap(0, Relaxed)
 }
 
+/// The allowance a read went past, if one did (the module then stopped).
+#[no_mangle]
+pub extern "C" fn pq_overworked() -> f64 {
+    OVERWORKED.swap(0, Relaxed) as f64
+}
+
+/// The last read's work, and what it was allowed (for tests).
+#[no_mangle]
+pub extern "C" fn pq_work(allowed: u32) -> f64 {
+    (if allowed != 0 { &WORK_ALLOWED } else { &WORK_DONE }).load(Relaxed) as f64
+}
+
 /// Free the last read's buffers.
 #[no_mangle]
 pub extern "C" fn pq_read_end() {
@@ -1733,6 +2080,38 @@ mod tests {
         assert!(offset_indexes_fit(&meta(&[(4, 20), (MAX_INDEX_SPAN - 16, 20)])));
         assert!(!offset_indexes_fit(&meta(&[(4, 20), (MAX_INDEX_SPAN - 15, 20)])));
         assert!(!offset_indexes_fit(&meta(&[(4, 20), (i64::MAX - 5, 20)])));
+    }
+
+    // Row groups of 0 to i32::MAX rows, and column chunks that share no bytes.
+    #[test]
+    fn layouts_that_arrow_rs_would_misread_are_refused() {
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(parse_message_type("message s { required int32 a; }").unwrap())));
+        // Row groups of `rows` rows, each one chunk of `size` bytes at `at`.
+        let meta = |groups: &[(i64, i64, i64)]| {
+            let groups = groups
+                .iter()
+                .map(|&(rows, at, size)| {
+                    let c = ColumnChunkMetaData::builder(schema.column(0))
+                        .set_data_page_offset(at)
+                        .set_total_compressed_size(size)
+                        .build()
+                        .unwrap();
+                    RowGroupMetaData::builder(schema.clone()).set_num_rows(rows).set_column_metadata(vec![c]).build().unwrap()
+                })
+                .collect();
+            ParquetMetaData::new(FileMetaData::new(1, 0, None, None, schema.clone(), None), groups)
+        };
+        let code = |m: &ParquetMetaData| check_layout(m).err().map(|Fail(c, why)| (c, why));
+        assert!(code(&meta(&[(10, 4, 100), (10, 104, 100)])).is_none());
+        assert!(code(&meta(&[(i64::from(i32::MAX), 4, 100), (i64::from(i32::MAX), 104, 100), (0, 204, 0)])).is_none());
+        let (c, why) = code(&meta(&[(10, 4, 100), (10, 103, 100)])).unwrap();
+        assert!(c == -1.0 && why.contains("share bytes"), "{why}");
+        assert!(code(&meta(&[(10, 4, 100), (10, 4, 100)])).is_some());
+        assert_eq!(code(&meta(&[(-1, 4, 100)])).unwrap().0, -1.0);
+        assert_eq!(code(&meta(&[(i64::from(i32::MAX) + 1, 4, 100)])).unwrap().0, -3.0);
+        assert_eq!(code(&meta(&[(10, 4, -1)])).unwrap().0, -1.0);
     }
 
     // A column of nulls only is `.` in every row, read as numbers or as

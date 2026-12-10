@@ -105,3 +105,22 @@ test("missing values are dta-parser 2's objects, shared through the realm", () =
   assert.equal(pq.missingValue(2), pq.MISSING[".a"]);
   assert.ok(pq.isMissing(pq.MISSING[".z"]) && !pq.isMissing(0));
 });
+
+test("openParquetFile refuses a named pipe at once, not waiting for a writer", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "pqparser-"));
+  try {
+    const fifo = join(dir, "pipe.parquet");
+    execFileSync("mkfifo", [fifo]);
+    // In a child, so that a reader that waits does not hang the tests.
+    const node = new URL("../dist/node.js", import.meta.url).pathname;
+    const script = `try { require(${JSON.stringify(node)}).openParquetFile(${JSON.stringify(fifo)}); } catch (e) { console.log(e.code); }`;
+    const run = spawnSync(process.execPath, ["-e", script], { timeout: 10000, encoding: "utf8" });
+    assert.equal(run.signal, null, "openParquetFile waited for a writer");
+    assert.equal(run.stdout.trim(), "DTA_IO");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

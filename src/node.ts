@@ -1,6 +1,7 @@
 // pqparser/node: open a Parquet file on disk.
 
 import * as fs from "node:fs";
+import { dtaError } from "./errors";
 import { ParquetReader, type ParquetOptions } from "./parquet";
 
 /**
@@ -10,9 +11,12 @@ import { ParquetReader, type ParquetOptions } from "./parquet";
  */
 export function openParquetFile(file: string | number, options: ParquetOptions = {}): ParquetReader {
   const owned = typeof file === "string";
-  const fd = owned ? fs.openSync(file, "r") : file;
+  // Without blocking: opening a named pipe to read waits for a writer.
+  const fd = owned ? fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)) : file;
   try {
-    const length = fs.fstatSync(fd).size;
+    const stat = fs.fstatSync(fd);
+    if (owned && !stat.isFile()) throw dtaError("DTA_IO", `${file} is not a regular file`);
+    const length = stat.size;
     const read = (into: Uint8Array, offset: number) => {
       let done = 0;
       while (done < into.length) {

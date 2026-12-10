@@ -3,9 +3,9 @@
 // quadratic work show. Each fails fast with a coded error, in bounded memory.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { brotliCompressSync, constants, gzipSync } from "node:zlib";
-import { BROTLI, BYTE_ARRAY, GZIP, INT32, SNAPPY, Thrift, boolLists, hiddenBoolLists, parquet } from "./craft.mjs";
-import { pq } from "./helpers.mjs";
+import { brotliCompressSync, constants, gzipSync, zstdCompressSync } from "node:zlib";
+import { BROTLI, BYTE_ARRAY, GZIP, INT32, SNAPPY, Thrift, boolLists, dataPage, hiddenBoolLists, levels, parquet } from "./craft.mjs";
+import { old, pq } from "./helpers.mjs";
 
 /** What `f` throws. */
 function thrown(f) {
@@ -86,8 +86,25 @@ test("a page header that runs on is cut off, not read to the end of the file", (
   assert.ok(read < 80 * MiB, `${read / MiB} MiB read`);
 });
 
-test("a well-formed file with an offset index reads", () => {
-  assert.deepEqual([...pq.openParquet(parquet({ rows: 2, body: TWO, pageIndex: true })).readColumns([0])[0].values], [1, 2]);
+/** Whether the file's chunks give offset indexes, and whether they were read. */
+function offsetIndexes(r) {
+  r.core.call((x) => x.pq_meta());
+  return JSON.parse(r.core.text()).offsetIndexes;
+}
+
+test("a well-formed file with an offset index reads, with it", () => {
+  const r = pq.openParquet(parquet({ rows: 2, body: TWO, pageIndex: true }));
+  assert.deepEqual([...r.readColumns([0])[0].values], [1, 2]);
+  assert.deepEqual(offsetIndexes(r), [true, true]);
+});
+
+test("an offset index that names its page twice is left out, not followed", () => {
+  // Two locations of the one page, for rows 0 and 1: arrow-rs would read it twice.
+  const page = dataPage(2, TWO).length;
+  const index = new Thrift().list(1, 12, [0, 1], (t, row) => t.inner((t) => t.i64(1, 4).i32(2, page).i64(3, row))).end();
+  const r = pq.openParquet(parquet({ rows: 2, body: TWO, offsetIndex: index }));
+  assert.deepEqual(offsetIndexes(r), [true, false]);
+  assert.deepEqual([...r.readColumns([0])[0].values], [1, 2]);
 });
 
 test("an offset index shared by every column chunk is left out, not decoded once per chunk", () => {
@@ -153,4 +170,190 @@ test("a value label code named like an Object method is not a missing value", ()
   const r = pq.openParquet(parquet({ body: Buffer.alloc(4), kv: [["dta", profile]] }));
   const labels = r.valueLabels("s");
   assert.ok(labels === undefined || [...labels.keys()].every((k) => typeof k !== "function"), String(labels && [...labels.keys()]));
+});
+
+test("pages that inflate far past their bytes stop a read early, for every codec that can", () => {
+  // 2,048 row groups of one row, each its own page of a few bytes that
+  // inflates to 16 MiB: a window of them took 16 s (64 MiB pages, a
+  // minute), decompressing 32 GiB.
+  const zeros = Buffer.alloc(16 * MiB);
+  for (const [codec, body] of [
+    [BROTLI, brotliCompressSync(zeros, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } })],
+    [6, zstdCompressSync(zeros)],
+    [GZIP, gzipSync(zeros, { level: 9 })],
+  ]) {
+    const r = pq.openParquet(parquet({ rows: 1, groups: 2048, codec, uncompressed: zeros.length, body }));
+    const t = performance.now();
+    const e = thrown(() => r.readColumns([0], { start: 0, count: 2048 }));
+    assert.equal(e.code, "DTA_TOO_LARGE", e.message);
+    assert.match(e.message, /decompress far more than it reads/);
+    assert.ok(performance.now() - t < 3000, `codec ${codec}: ${performance.now() - t} ms`);
+  }
+});
+
+test("column chunks that share bytes are refused", () => {
+  // Every chunk the one page: each would be decoded again for every chunk.
+  const columns = [0, 1].map((k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
+  for (const o of [{ schema: columns }, { groups: 2 }]) {
+    const e = thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, shared: true, ...o })));
+    assert.equal(e.code, "DTA_CORRUPT", e.message);
+    assert.match(e.message, /share bytes/);
+    assert.deepEqual([...pq.openParquet(parquet({ rows: 2, body: TWO, ...o })).readColumns([0], { start: 0, count: 2 })[0].values], [1, 2]);
+  }
+});
+
+test("a window over many small pages reads each byte of the file about once", () => {
+  // Each page header was read through a buffer of its own, 64 KiB a page:
+  // 12 GB for a window of 200,000 pages of a 4 MB file.
+  const n = 50000;
+  const one = dataPage(1, Buffer.from([1, 0, 0, 0]));
+  const b = parquet({ rows: n, values: 1, body: Buffer.from([1, 0, 0, 0]), after: Buffer.concat(Array.from({ length: n - 1 }, () => one)) });
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  read = 0;
+  assert.equal(r.readColumns([0], { start: n - 2048, count: 2048 })[0].values.length, 2048);
+  assert.ok(read < 2 * b.length, `${read} bytes read of a file of ${b.length}`);
+  // Two columns read in turn, a page each (the footer's sizes make batches
+  // of one row): each header read takes a few dozen bytes, not 64 KiB.
+  const m = 20000;
+  const two = [0, 1].map((k) => ({ name: `c${k}`, type: INT32, rep: 0 }));
+  const c = parquet({ rows: m, values: 1, schema: two, body: Buffer.from([1, 0, 0, 0]), after: Buffer.concat(Array.from({ length: m - 1 }, () => one)), chunkMeta: (t) => t.i64(6, 2 ** 40) });
+  read = 0;
+  const s = new pq.ParquetReader((into, at) => {
+    into.set(c.subarray(at, at + into.length));
+    read += into.length;
+  }, c.length);
+  read = 0;
+  assert.equal(s.readColumns([0, 1], { start: m - 2048, count: 2048 })[1].values.length, 2048);
+  assert.ok(read < 4 * c.length, `${read} bytes read of a file of ${c.length}`);
+});
+
+test("a row group of more rows than wasm32 counts is refused, not read wrong", () => {
+  // arrow-rs counts rows in 32 bits here: three pages of 2^31 - 1 nulls,
+  // then 1 to 12, read the last 12 rows as nulls; a row group of 2^31
+  // rows read none.
+  const big = 2 ** 31 - 1;
+  const twelve = Buffer.alloc(48);
+  for (let i = 0; i < 12; i++) twelve.writeInt32LE(i + 1, 4 * i);
+  const nulls = levels([[big, 0]]);
+  const x = [{ name: "x", type: INT32, rep: 1 }];
+  const last = dataPage(12, Buffer.concat([levels([[12, 1]]), twelve]));
+  const huge = parquet({ rows: 3 * big + 12, values: big, schema: x, body: nulls, after: Buffer.concat([dataPage(big, nulls), dataPage(big, nulls), last]) });
+  assert.equal(thrown(() => pq.openParquet(huge)).code, "DTA_TOO_LARGE");
+  const seven = dataPage(1, Buffer.concat([levels([[1, 1]]), Buffer.from([7, 0, 0, 0])]));
+  const at = (rows, groups) => parquet({ rows, groups, values: rows - 1, schema: x, body: levels([[rows - 1, 0]]), after: seven });
+  assert.equal(thrown(() => pq.openParquet(at(big + 1, 1))).code, "DTA_TOO_LARGE");
+  // Three row groups of 2^31 - 1 rows each, more than 2^32 in all, read right.
+  const r = pq.openParquet(at(big, 3));
+  const cells = (rows) => r.readRowsAt(rows).map((row) => row[0]?.missing ?? row[0]);
+  assert.deepEqual(cells([0, big - 1, 2 * big - 1, 3 * big - 2, 3 * big - 1]), [".", 7, 7, ".", 7]);
+  assert.deepEqual([...r.readColumns([0], { start: 3 * big - 2, count: 2 })[0].values], [NaN, 7]);
+  // Exactly 2^32 rows in all: arrow-rs, taking the file's count in 32 bits, read none.
+  const g = 2 ** 30;
+  const four = pq.openParquet(parquet({ rows: g, groups: 4, values: g - 1, schema: x, body: levels([[g - 1, 0]]), after: seven }));
+  assert.equal(four.info.nobs, 2 ** 32);
+  assert.deepEqual(four.readRowsAt([g - 1, 2 ** 32 - 1]).map((row) => row[0]), [7, 7]);
+});
+
+test("a negative row count is refused", () => {
+  assert.equal(thrown(() => pq.openParquet(parquet({ rows: -5, body: Buffer.alloc(4) }))).code, "DTA_CORRUPT");
+});
+
+test("mending a footer stops when it has decoded as much as it may", () => {
+  // 64 names, each on 64 INT32 columns annotated UUID: mending them took
+  // 4 s (19 s with 20,000 more columns), reading the footer 4,600 times.
+  const leaves = [];
+  for (let n = 0; n < 64; n++) for (let c = 0; c < 64; c++) leaves.push({ name: `n${n}`, type: INT32, rep: 1, uuid: true });
+  const t = performance.now();
+  const e = thrown(() => pq.openParquet(parquet({ schema: leaves, rowGroup: false, body: Buffer.alloc(0) })));
+  assert.equal(e.code, "DTA_CORRUPT");
+  assert.match(e.message, /Uuid/);
+  assert.ok(performance.now() - t < 1500, `${performance.now() - t} ms`);
+});
+
+test("a statistic of megabytes is read in proportion to its size", () => {
+  // Each byte as a two-character string: 7 s and 3 GB for 30 MiB.
+  const stat = Buffer.alloc(30 * MiB, 0x41);
+  const b = parquet({ rows: 1, schema: [{ name: "b", type: BYTE_ARRAY, rep: 0 }], body: Buffer.from([1, 0, 0, 0, 0x61]), chunkMeta: (t) => t.struct(12, (t) => t.binary(5, stat).binary(6, stat)) });
+  const t = performance.now();
+  const min = pq.openParquet(b).variables[0].chunks[0].min;
+  assert.ok(performance.now() - t < 3000, `${performance.now() - t} ms`);
+  assert.ok(min instanceof Uint8Array && Object.getPrototypeOf(min) === Uint8Array.prototype);
+  assert.ok(Buffer.from(min).equals(stat));
+});
+
+test("a throw inside a call to the module stops the reader", () => {
+  // JavaScript's stack running out inside the module leaves it part way through.
+  const r = pq.openParquet(parquet({ rows: 2, body: TWO }));
+  assert.throws(() => r.core.call(() => {
+    throw new RangeError("Maximum call stack size exceeded");
+  }), RangeError);
+  const e = thrown(() => r.readColumns([0]));
+  assert.equal(e.code, "DTA_CORRUPT");
+  assert.match(e.message, /stopped earlier: Maximum call stack/);
+});
+
+test("files that compress well read with room to spare in the work a read may do", () => {
+  // Written by 1.1.0: constants, long text that zstd shrinks 100 times,
+  // unique text. Windows and whole columns, each call well within its allowance.
+  const n = 200000;
+  const base = "lorem ipsum dolor sit amet ".repeat(10);
+  const variables = [
+    { name: "zero", type: "double", values: new Float64Array(n) },
+    { name: "seq", type: "long", values: Float64Array.from({ length: n }, (_, i) => i) },
+    { name: "long", type: "string", values: Array.from({ length: n }, (_, i) => base + i) },
+    { name: "uniq", type: "string", values: Array.from({ length: n }, (_, i) => (i * 2654435761).toString(36).repeat(4)) },
+  ];
+  for (const compression of ["zstd", "gzip", "snappy"]) {
+    const r = pq.openParquet(old.writeParquet({ variables }, { compression }));
+    let worst = 0;
+    const proto = Object.getPrototypeOf(r.core);
+    const readEnd = proto.readEnd;
+    proto.readEnd = function () {
+      worst = Math.max(worst, this.exports.pq_work(0) / this.exports.pq_work(1));
+      return readEnd.call(this);
+    };
+    try {
+      for (let s = 0; s < n; s += 9973) r.readColumns([0, 1, 2, 3], { start: s, count: Math.min(2048, n - s) });
+      r.readRowsAt(Array.from({ length: 2000 }, (_, i) => (i * 7919) % n), [0, 1, 2, 3]);
+      for (const k of [0, 1, 2, 3]) r.readColumns([k]);
+    } finally {
+      proto.readEnd = readEnd;
+    }
+    assert.ok(worst < 0.5, `${compression}: ${worst} of the allowance`);
+  }
+});
+
+test("a footer length the file does not hold grows no memory", () => {
+  // The module grows its memory ahead of decoding a footer it holds.
+  const b = Buffer.concat([Buffer.from("PAR1"), Buffer.from([0xf0, 0xff, 0xff, 0xff]), Buffer.from("PAR1")]);
+  let r;
+  const e = thrown(() => {
+    r = new pq.ParquetReader((into, at) => into.set(b.subarray(at, at + into.length)), b.length);
+  });
+  assert.equal(e.code, "DTA_CORRUPT");
+  // The reader is not returned; its memory, as the open left it, is reached through a spy.
+  const proto = Object.getPrototypeOf(pq.openParquet(parquet({ rows: 2, body: TWO })).core);
+  const call = proto.call;
+  let grown = 0;
+  proto.call = function (...args) {
+    try {
+      return call.apply(this, args);
+    } finally {
+      grown = Math.max(grown, this.exports.memory.buffer.byteLength);
+    }
+  };
+  // Nor a file that does not end in PAR1, whatever its last bytes say.
+  const other = Buffer.alloc(8 * MiB);
+  other.writeUInt32LE(8 * MiB - 16, 8 * MiB - 8);
+  try {
+    thrown(() => pq.openParquet(b));
+    thrown(() => pq.openParquet(other));
+  } finally {
+    proto.call = call;
+  }
+  assert.ok(grown < 16 * MiB, `${grown / MiB} MiB`);
 });
