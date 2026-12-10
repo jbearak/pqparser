@@ -269,6 +269,7 @@ impl ChunkReader for Host {
         // arrow-rs reads page headers so (and the footer's last 8 bytes): a
         // header that runs on is cut off at `MAX_HEADER`, not read to the end.
         let end = self.len.min(start.saturating_add(MAX_HEADER));
+        check_walked(self.len, start)?;
         Ok(HostRead { at: start.min(end), end, len: self.len })
     }
 
@@ -287,6 +288,174 @@ impl ChunkReader for Host {
         check_indexed(start, length, &v)?;
         Ok(v.into())
     }
+}
+
+/// Where arrow-rs is in a column chunk that it reads by walking its page
+/// headers (no offset index; a leaf that does not repeat): the last header
+/// checked, its body, the next header, and whether a data page has been read.
+struct Walk {
+    start: u64,
+    end: u64,
+    last: u64,
+    body: u64,
+    next: u64,
+    data: bool,
+}
+
+thread_local! {
+    /// The chunks arrow-rs reads header by header, by start. arrow-rs skips
+    /// a page by a V2 header's `num_rows` but decodes its `num_values`, and
+    /// takes a dictionary page after a data page in a read that decodes it
+    /// but not in one that skips it, so two reads gave different values for
+    /// a row. Each header is checked as arrow-rs opens it.
+    static WALKED: RefCell<Vec<Walk>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The chunks of `meta` that `WALKED` follows: those of leaves that do not
+/// repeat, with no offset index.
+fn walked_chunks(meta: &ParquetMetaData) -> Vec<Walk> {
+    let descr = meta.file_metadata().schema_descr();
+    let index = meta.page_index();
+    let mut chunks = Vec::new();
+    for (g, rg) in meta.row_groups().iter().enumerate() {
+        for (c, chunk) in rg.columns().iter().enumerate() {
+            let indexed = index.is_some_and(|x| x.offset_index(g, c).is_some());
+            let (Some((start, end)), false, false) = (chunk_range(chunk), indexed, descr.column(c).max_rep_level() > 0) else { continue };
+            let (start, end) = (start as u64, end as u64);
+            // An empty chunk, which may lie inside another (`check_layout`
+            // passes it), would hide that one's pages from the lookup.
+            if start == end {
+                continue;
+            }
+            chunks.push(Walk { start, end, last: u64::MAX, body: u64::MAX, next: start, data: false });
+        }
+    }
+    chunks.sort_unstable_by_key(|w| w.start);
+    chunks
+}
+
+/// An error if arrow-rs, opening the file at `at`, is at a page header of a
+/// chunk `WALKED` follows that it may not read: one this reader does not
+/// check, a V2 header whose rows are not its values, or a dictionary page
+/// after a data page. arrow-rs opens a chunk at its start, then at each
+/// next header, or again at the last header or its body.
+fn check_walked(len: u64, at: u64) -> parquet::errors::Result<()> {
+    WALKED.with(|w| {
+        let mut w = w.borrow_mut();
+        let k = match w.binary_search_by_key(&at, |c| c.start) {
+            Ok(k) => k,
+            Err(0) => return Ok(()),
+            Err(k) => k - 1,
+        };
+        let c = &mut w[k];
+        if at >= c.end || (at != c.start && at != c.next && (at == c.last || at == c.body)) {
+            return Ok(());
+        }
+        if at == c.start {
+            c.data = false;
+        } else if at != c.next {
+            return Err(general(format!("arrow-rs read a page header at byte {at}, where none begins")));
+        }
+        let fail = |why: &str| Err(general(format!("the page at byte {at}: {why}")));
+        let most = (c.end - at).min(MAX_HEADER).min(len.saturating_sub(at));
+        let Some(header) = header_at(len, at, most)? else {
+            return fail("its header is one this reader does not check");
+        };
+        let body = at + header.len as u64;
+        let Some(next) = u64::try_from(header.size).ok().and_then(|n| body.checked_add(n)).filter(|&n| n <= c.end) else {
+            return fail("its size runs past its column chunk");
+        };
+        match header.ty {
+            0 | 3 if header.rows.is_some_and(|r| Some(r) != header.values) => return fail("a V2 page whose rows are not its values"),
+            0 | 3 => c.data = true,
+            2 if c.data => return fail("a dictionary page after a data page"),
+            2 => {}
+            _ => return fail("not a data or dictionary page"),
+        }
+        (c.last, c.body, c.next) = (at, body, next);
+        Ok(())
+    })
+}
+
+/// The page header at `at`, of at most `most` bytes, as `page_header`
+/// reads it. Read from the window arrow-rs reads headers from, and refilled
+/// from `at` as arrow-rs would refill it, so that arrow-rs, reading the
+/// same header next, finds it there; a header longer than a window is read
+/// from the file in growing parts.
+fn header_at(len: u64, at: u64, most: u64) -> parquet::errors::Result<Option<PageHeader>> {
+    let failed = || general("reading the file failed".into());
+    if most == 0 || at >= len {
+        return Ok(None);
+    }
+    let mut need = 1u64;
+    loop {
+        if need > WINDOW {
+            // Longer than a window (statistics of tens of KiB): read field
+            // by field, past the bytes of strings, in small parts.
+            let mut b = HeaderBytes { start: at, size: most as usize, from: 0, held: Vec::new(), failed: false };
+            let h = page_header(&mut b);
+            return if b.failed { Err(failed()) } else { Ok(h) };
+        }
+        let (h, have) = WINDOW_CACHE.with(|w| {
+            let mut w = w.borrow_mut();
+            let end = w.start + w.bytes.len() as u64;
+            if !(w.start <= at && at < end && end - at >= need.min(most)) {
+                let take = (2 * w.used).clamp(WINDOW_MIN, WINDOW).max(need).min(len - at) as usize;
+                w.used = 0;
+                w.bytes.resize(take, 0);
+                if unsafe { host_read(w.bytes.as_mut_ptr(), take, at as f64) } != 0 {
+                    w.bytes.clear();
+                    return Err(failed());
+                }
+                w.start = at;
+            }
+            let from = (at - w.start) as usize;
+            let have = ((w.bytes.len() - from) as u64).min(most);
+            Ok((page_header(&w.bytes[from..from + have as usize]), have))
+        })?;
+        if h.is_some() || have >= most {
+            return Ok(h);
+        }
+        need = (have * 4).max(WINDOW_MIN);
+    }
+}
+
+/// A page header's `size` bytes from `start` in the file, read in parts of
+/// `HEADER_PART` bytes as `Thrift` asks for them: the bytes it skips are
+/// not read.
+struct HeaderBytes {
+    start: u64,
+    size: usize,
+    from: usize,
+    held: Vec<u8>,
+    failed: bool,
+}
+
+const HEADER_PART: usize = 256;
+
+impl ThriftBytes for &mut HeaderBytes {
+    fn byte_at(&mut self, at: usize) -> Option<u8> {
+        if at >= self.size || self.failed {
+            return None;
+        }
+        if !(self.from..self.from + self.held.len()).contains(&at) {
+            self.held.resize(HEADER_PART.min(self.size - at), 0);
+            if unsafe { host_read(self.held.as_mut_ptr(), self.held.len(), (self.start + at as u64) as f64) } != 0 {
+                self.failed = true;
+                return None;
+            }
+            self.from = at;
+        }
+        Some(self.held[at - self.from])
+    }
+
+    fn size(&self) -> usize {
+        self.size
+    }
+}
+
+fn general(why: String) -> parquet::errors::ParquetError {
+    parquet::errors::ParquetError::General(why)
 }
 
 /// What a page that an offset index locates must be: a data page of so
@@ -350,17 +519,25 @@ fn check_indexed(start: u64, length: usize, bytes: &[u8]) -> parquet::errors::Re
     }
 }
 
-/// The values a page header says its page holds, as arrow-rs takes them
-/// (`num_values` of the header for its type), or `Some(None)` for a page
-/// that is not a data page; `None` for a header that does not read, or
-/// that arrow-rs might read otherwise: a field it reads by its id given
-/// another type, or given twice.
-fn page_values(b: &[u8]) -> Option<Option<i32>> {
+/// A page header as arrow-rs takes it: its length in bytes, page type,
+/// compressed size, and, for a data page, `num_values` (and a V2 page's
+/// `num_rows`); `None` for a header that does not read, or that arrow-rs
+/// might read otherwise: a field it reads by its id given another type, or
+/// given twice.
+struct PageHeader {
+    len: usize,
+    ty: i32,
+    size: i32,
+    values: Option<i32>,
+    rows: Option<i32>,
+}
+
+fn page_header<B: ThriftBytes>(b: B) -> Option<PageHeader> {
     const I32: u8 = 5;
     const STRUCT: u8 = 12;
     let mut t = Thrift { b, at: 0 };
     let (mut last, mut seen) = (0i16, 0u32);
-    let (mut ty, mut v1, mut v2) = (None, None, None);
+    let (mut ty, mut size, mut v1, mut v2) = (None, None, None, None);
     while let Some((id, ft)) = t.field(&mut last)? {
         if (1..=8).contains(&id) {
             if seen & 1 << id != 0 {
@@ -373,14 +550,16 @@ fn page_values(b: &[u8]) -> Option<Option<i32>> {
                 let v = (ft == I32).then(|| t.i32())??;
                 if id == 1 {
                     ty = Some(v);
+                } else if id == 3 {
+                    size = Some(v);
                 }
             }
             5 | 8 if ft == STRUCT => {
                 let n = header_struct(&mut t, if id == 5 { &[(1, I32), (2, I32), (3, I32), (4, I32)] } else { V2 })?;
                 if id == 5 {
-                    v1 = n;
+                    v1 = Some(n);
                 } else {
-                    v2 = n;
+                    v2 = Some(n);
                 }
             }
             6 if ft == STRUCT => drop(header_struct(&mut t, &[])?),
@@ -389,22 +568,34 @@ fn page_values(b: &[u8]) -> Option<Option<i32>> {
             _ => t.skip(ft, true, 0)?,
         }
     }
-    match ty? {
-        0 => Some(Some(v1?)),
-        3 => Some(Some(v2?)),
-        1 | 2 => Some(None),
-        _ => None,
-    }
+    let (ty, size) = (ty?, size?);
+    let (values, rows) = match ty {
+        0 => (Some(v1?.0?), None),
+        3 => {
+            let (values, rows) = v2?;
+            (Some(values?), Some(rows?))
+        }
+        1 | 2 => (None, None),
+        _ => return None,
+    };
+    Some(PageHeader { len: t.at, ty, size, values, rows })
+}
+
+/// The values a page header says its page holds, as arrow-rs takes them
+/// (`num_values` of the header for its type), or `Some(None)` for a page
+/// that is not a data page; `None` for a header `page_header` refuses.
+fn page_values(b: &[u8]) -> Option<Option<i32>> {
+    page_header(b).map(|h| h.values)
 }
 
 /// DataPageHeaderV2's fields that arrow-rs reads by id: six i32s and a boolean.
 const V2: &[(i16, u8)] = &[(1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (7, 1)];
 
 /// A page header's struct, whose fields `typed` (id, type; a boolean as 1)
-/// arrow-rs reads by id: its field 1, when that is an i32, or `Some(None)`
-/// without one; `None` if a typed field has another type or comes twice.
-fn header_struct(t: &mut Thrift, typed: &[(i16, u8)]) -> Option<Option<i32>> {
-    let (mut last, mut seen, mut first) = (0i16, 0u32, None);
+/// arrow-rs reads by id: its fields 1 and 3, when they are i32s, or `None`
+/// for each it lacks; `None` if a typed field has another type or comes twice.
+fn header_struct<B: ThriftBytes>(t: &mut Thrift<B>, typed: &[(i16, u8)]) -> Option<(Option<i32>, Option<i32>)> {
+    let (mut last, mut seen, mut first, mut third) = (0i16, 0u32, None, None);
     while let Some((id, ft)) = t.field(&mut last)? {
         let Some(&(_, want)) = typed.iter().find(|f| f.0 == id) else {
             t.skip(ft, true, 1)?;
@@ -420,12 +611,14 @@ fn header_struct(t: &mut Thrift, typed: &[(i16, u8)]) -> Option<Option<i32>> {
                 let v = t.i32()?;
                 if id == 1 {
                     first = Some(v);
+                } else if id == 3 {
+                    third = Some(v);
                 }
             }
             _ => return None,
         }
     }
-    Some(first)
+    Some((first, third))
 }
 
 /// What one read leaves for JavaScript, per column.
@@ -543,6 +736,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
     match load(&file) {
         Ok(Loaded { meta, footer, ignored }) => {
             INDEXED.with(|x| *x.borrow_mut() = indexed_pages(&meta));
+            WALKED.with(|x| *x.borrow_mut() = walked_chunks(&meta));
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
                     file,
@@ -885,15 +1079,32 @@ fn unknown_logical(meta: &ParquetMetaData) -> bool {
     meta.file_metadata().schema_descr().columns().iter().any(|c| matches!(c.logical_type_ref(), Some(LogicalType::_Unknown { .. })))
 }
 
-/// Thrift's compact protocol, as far as the footer's mending needs it.
-struct Thrift<'a> {
-    b: &'a [u8],
+/// Thrift's compact protocol, as far as the footer's mending and page
+/// headers need it, over bytes in memory or (`HeaderBytes`) in the file.
+struct Thrift<B> {
+    b: B,
     at: usize,
 }
 
-impl Thrift<'_> {
+/// Bytes `Thrift` reads: the byte at `at`, and how many there are.
+trait ThriftBytes {
+    fn byte_at(&mut self, at: usize) -> Option<u8>;
+    fn size(&self) -> usize;
+}
+
+impl ThriftBytes for &[u8] {
+    fn byte_at(&mut self, at: usize) -> Option<u8> {
+        self.get(at).copied()
+    }
+
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<B: ThriftBytes> Thrift<B> {
     fn byte(&mut self) -> Option<u8> {
-        let x = *self.b.get(self.at)?;
+        let x = self.b.byte_at(self.at)?;
         self.at += 1;
         Some(x)
     }
@@ -970,7 +1181,7 @@ impl Thrift<'_> {
             }
             _ => return None,
         }
-        (self.at <= self.b.len()).then_some(())
+        (self.at <= self.b.size()).then_some(())
     }
 }
 
@@ -1051,7 +1262,7 @@ fn column_meta_type(id: i16) -> Option<u8> {
 /// columns, meta_data) whose type is not Parquet's, or a
 /// dictionary_page_offset of 0 (the chunk's first page is then at
 /// data_page_offset, as for any chunk without the field); `dropped` counts them.
-fn copy_struct(t: &mut Thrift, out: &mut Vec<u8>, path: &mut Vec<i16>, dropped: &mut usize) -> Option<()> {
+fn copy_struct(t: &mut Thrift<&[u8]>, out: &mut Vec<u8>, path: &mut Vec<i16>, dropped: &mut usize) -> Option<()> {
     const TO_META: [i16; 3] = [4, 1, 3];
     let mut last = 0;
     while let Some((id, ty)) = t.field(&mut last)? {
@@ -1147,7 +1358,7 @@ fn decimal_fields(footer: &[u8]) -> Option<Vec<u8>> {
 /// A schema element's name (field 4).
 fn name_of(fields: &Fields) -> Option<&[u8]> {
     let (_, _, v) = fields.iter().find(|f| (f.0, f.1) == (4, 8))?;
-    let mut t = Thrift { b: v, at: 0 };
+    let mut t = Thrift { b: &v[..], at: 0 };
     let n = t.varint()? as usize;
     v.get(t.at..t.at + n)
 }
@@ -1241,7 +1452,7 @@ fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
     rewrite_schema(footer, |fields| {
         let text = fields.iter().any(|(id, ty, v)| match (id, ty) {
             (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 12 || (all && matches!(k, 1 | 4))),
-            (6, 5) => Thrift { b: v, at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
+            (6, 5) => Thrift { b: &v[..], at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
             _ => false,
         });
         if text {
@@ -1383,10 +1594,24 @@ fn stat(o: &mut String, s: &Statistics, max: bool) {
 /// or the reason it could not be read.
 fn arrow_fields(o: &mut String, text: &str) {
     let fields = base64::engine::general_purpose::STANDARD.decode(text).map_err(|e| e.to_string()).and_then(|bytes| {
-        let slice = if bytes.len() > 8 && bytes[..4] == [255; 4] { &bytes[8..] } else { &bytes[..] };
-        let message = arrow_ipc::root_as_message(slice).map_err(|e| e.to_string())?;
-        let schema = message.header_as_schema().ok_or("the message is not a schema")?;
-        arrow_ipc::convert::try_fb_to_schema(schema).map_err(|e| e.to_string())
+        let schema_of = |slice: &[u8]| {
+            let message = arrow_ipc::root_as_message(slice).map_err(|e| e.to_string())?;
+            let schema = message.header_as_schema().ok_or("the message is not a schema")?;
+            arrow_ipc::convert::try_fb_to_schema(schema).map_err(|e| e.to_string())
+        };
+        if bytes.len() > 8 && bytes[..4] == [255; 4] {
+            return schema_of(&bytes[8..]);
+        }
+        // As arrow-rs reads it, then as Arrow's legacy framing (a 4-byte
+        // length and no continuation marker), which pyarrow writes with
+        // `use_legacy_format=True` and reads.
+        schema_of(&bytes).or_else(|e| {
+            let len = bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+            match len {
+                Some(n) if n > 0 && n <= bytes.len() - 4 => schema_of(&bytes[4..4 + n]).map_err(|_| e),
+                _ => Err(e),
+            }
+        })
     });
     match fields {
         Ok(schema) => {

@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { FIXTURES, OPTIONS, bytesOf, old, plain, pq } from "./helpers.mjs";
+import { parquet } from "./craft.mjs";
+import { FIXTURES, OPTIONS, bytesOf, old, plain, pq, pqNode } from "./helpers.mjs";
 
 const bytes = bytesOf(join(FIXTURES, "compat/pyarrow_nested.parquet"));
 const code = (c) => (e) => e.code === c;
@@ -95,6 +96,35 @@ test("scattered rows read without decoding the rows between them", () => {
   r.close();
 });
 
+test("a categorical's levels read the same on every read, whatever a caller does to those it was given", () => {
+  // The level-to-code map is made once per column and kept; each read still
+  // gives the caller its own copy of the levels.
+  const bytes = old.writeParquet({ variables: [{ name: "c", type: "categorical", levels: ["a", "b", "c"], values: [2, 0, null, 1] }] });
+  const r = pq.openParquet(bytes, OPTIONS);
+  assert.deepEqual(r.variables[0].categorical, { levels: ["a", "b", "c"], ordered: false });
+  // Before, a caller's change to the levels it was given made reads throw DTA_INVALID.
+  r.variables[0].categorical.levels.shift();
+  const first = r.readColumns([0])[0];
+  assert.deepEqual([[...first.codes], first.values, [...first.missing]], [[2, 0, 0, 1], ["a", "b", "c"], [0, 0, 1, 0]]);
+  first.values.reverse();
+  const again = r.readColumns([0], { start: 1, count: 3 })[0];
+  assert.deepEqual([[...again.codes], again.values], [[0, 0, 1], ["a", "b", "c"]]);
+  assert.deepEqual(r.readRows(0, 4).map((row) => row[0]?.missing ?? row[0]), ["c", "a", ".", "b"]);
+  r.close();
+});
+
+test("an ARROW:schema in Arrow's legacy framing gives its time zone, as pyarrow reads it", () => {
+  // The schema message as dta-parser 1.1.0 writes it (continuation marker,
+  // length, message), then with only the length, as pyarrow writes with
+  // use_legacy_format=True.
+  const text = Buffer.from(old.writeParquet({ variables: [{ name: "x", type: "timestamp", unit: "us", timeZone: "America/New_York", values: [0] }] })).toString("latin1");
+  const ipc = Buffer.from(text.slice(text.indexOf("ARROW:schema")).match(/\/{4}[A-Za-z0-9+/=]+/)[0], "base64");
+  assert.deepEqual([...ipc.subarray(0, 4)], [255, 255, 255, 255]);
+  const legacy = ipc.subarray(4).toString("base64");
+  const r = pq.openParquet(parquet({ rows: 1, body: Buffer.alloc(8), schema: [{ name: "x", type: 2, rep: 0, ct: 10 }], kv: [["ARROW:schema", legacy]] }));
+  assert.deepEqual([r.variables[0].type, r.variables[0].timeZone, r.info.warnings], ["timestamp", "America/New_York", []]);
+});
+
 test("a file that does not end in PAR1 does not open", () => {
   const bytes = Buffer.from(bytesOf(join(FIXTURES, "compat/pyarrow_default.parquet")));
   bytes.write("BAD!", bytes.length - 4);
@@ -124,4 +154,53 @@ test("openParquetFile refuses a named pipe at once, not waiting for a writer", {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a file written over in place after it was opened is DTA_IO, not the new file's values under the old columns", async () => {
+  const { chmodSync, closeSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "pqparser-"));
+  try {
+    const path = join(dir, "x.parquet");
+    const a = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
+    // The same size, so only the modification time tells.
+    const b = old.writeParquet({ variables: [{ name: "b", type: "long", values: [3, 4] }] });
+    assert.equal(a.length, b.length);
+    // A rename or chmod changes no byte, and reads go on.
+    writeFileSync(path, a);
+    const kept = pqNode.openParquetFile(path);
+    renameSync(path, `${path}.moved`);
+    chmodSync(`${path}.moved`, 0o600);
+    assert.deepEqual(kept.readRows(0, 2), [[1], [2]]);
+    kept.close();
+    for (const byFd of [false, true]) {
+      writeFileSync(path, a);
+      const fd = byFd ? openSync(path, "r") : undefined;
+      const r = pqNode.openParquetFile(byFd ? fd : path);
+      writeFileSync(path, b);
+      // Before, the new file's values were read under the old file's column.
+      assert.throws(() => r.readRows(0, 2), (e) => e.code === "DTA_IO" && /changed/.test(e.cause.message));
+      r.close();
+      if (byFd) closeSync(fd);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a read that fails while opening is DTA_IO, the last one included", () => {
+  // Opening reads the last 8 bytes three times, the third outside the
+  // module; a ReadAt that throws there gave its own error, with no code.
+  const bytes = old.writeParquet({ variables: [{ name: "a", type: "long", values: [1, 2] }] });
+  const tails = (fail) => {
+    let seen = 0;
+    return (into, offset) => {
+      if (offset === bytes.length - 8 && ++seen === fail) throw new Error("the disk went away");
+      into.set(bytes.subarray(offset, offset + into.length));
+    };
+  };
+  for (const fail of [1, 2, 3]) {
+    assert.throws(() => new pq.ParquetReader(tails(fail), bytes.length), (e) => e.code === "DTA_IO" && e.cause.message === "the disk went away", `tail read ${fail}`);
+  }
+  new pq.ParquetReader(tails(4), bytes.length).close();
 });

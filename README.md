@@ -177,6 +177,12 @@ its size:
   repeat, a page the index locates must be a data page of the values the
   index gives it, and what lies before the first (read as the
   dictionary) must not be a data page; otherwise the read is an error.
+- Without an offset index, arrow-rs walks a chunk's page headers, and
+  skips a page by a V2 header's `num_rows` but decodes its `num_values`,
+  and takes a dictionary page that follows a data page only in reads
+  that decode it. For a column that does not repeat, each header is
+  checked as arrow-rs reads it: a V2 page whose rows are not its values,
+  or a dictionary page after a data page, is an error.
 - Mending a footer (see above) decodes it at most 8 times its size and
   16 MiB more in all; past that the footer is refused with arrow-rs's
   error.
@@ -186,14 +192,20 @@ its size:
 - Pages that hold fewer values than the footer says are an error, not
   rows of zeros.
 - `openParquetFile` opens a path without waiting (a named pipe would wait
-  for a writer) and refuses what is not a regular file.
+  for a writer) and refuses what is not a regular file. A read of a
+  file whose size or modification time has changed since it was opened
+  is `DTA_IO`, rather than the new file's pages read under the old
+  footer.
 
 One thing is in proportion to the rows asked for rather than to the
 file: the columns a read gives back are allocated in JavaScript before
 any is read. `readColumns` without a `count` asks for every row the row
 groups claim, and a few bytes can claim 2^31 − 1 rows (a column of nulls
 is one run of levels), so a caller of files it does not trust reads in
-windows, as table-viewer does.
+windows, as table-viewer does. Output columns longer than JavaScript
+can hold are `DTA_TOO_LARGE`, and the calls a read makes to the module are
+planned one at a time, so rows that are only claimed fail at the first
+call rather than filling the heap.
 
 ## Build and test
 

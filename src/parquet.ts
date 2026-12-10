@@ -545,6 +545,13 @@ export class ParquetReader implements TableReader {
   private readonly groups: readonly RowGroup[];
   /** Each variable name's first index, once a column is asked for by name. */
   private byName?: Map<string, number>;
+  /**
+   * Each profile categorical's levels, copied at open so that reads do not
+   * follow a caller's changes to `variables[k].categorical.levels`, and its
+   * level-to-code map, made at its first read and kept: remaking it on
+   * every read cost time in proportion to the levels.
+   */
+  private readonly fixedLevels: ({ levels: readonly string[]; codes?: Map<string, number> } | undefined)[];
   private readonly onClose?: () => void;
 
   /** Open a file given a function that reads its bytes and its length. */
@@ -562,7 +569,11 @@ export class ParquetReader implements TableReader {
     core.call((x) => x.pq_meta());
     const meta: RawMeta = JSON.parse(core.text());
     const tail = new Uint8Array(8);
-    read(tail, length - 8);
+    try {
+      read(tail, length - 8);
+    } catch (e) {
+      throw dtaError("DTA_IO", "reading the file failed", e);
+    }
     const warnings: string[] = [];
     const warn = (w: string) => warnings.push(w);
     for (const [name, why] of meta.ignored) warn(`column "${name}": its annotation does not fit its physical type, which is read instead (${why})`);
@@ -611,6 +622,7 @@ export class ParquetReader implements TableReader {
     const described = meta.fields.map((f, k) => describe(f, kinds[k], meta, int64, profile, extra[k]));
     this.variables = Object.freeze(described.map((d) => d.v));
     this.modes = described.map((d) => d.mode);
+    this.fixedLevels = this.variables.map((v) => (v.categorical?.levels ? { levels: [...v.categorical.levels] } : undefined));
     this.nested = this.variables.filter((v) => v.role === "nested").map((v) => v.name);
     this.profile = profile;
     this.core = core;
@@ -756,19 +768,30 @@ export class ParquetReader implements TableReader {
         }
       }
     }
-    const out: TableColumn[] = vars.map((v) => {
-      switch (v.columnKind) {
-        case "number":
-          return { kind: "number", values: new Float64Array(count), missing: new Uint8Array(count) };
-        case "bigint":
-          return { kind: "bigint", values: v.type === "uint64" ? new BigUint64Array(count) : new BigInt64Array(count), missing: new Uint8Array(count) };
-        case "dictionary":
-          return { kind: "dictionary", codes: new Uint32Array(count), values: v.categorical?.levels ? [...v.categorical.levels] : [], missing: new Uint8Array(count) };
-        default:
-          return { kind: "string", values: new Array<string | Uint8Array>(count), missing: new Uint8Array(count) };
-      }
+    const fixed = distinct.map((k) => {
+      const f = this.fixedLevels[k];
+      if (f && !f.codes) f.codes = new Map(f.levels.map((l, i) => [l, i]));
+      return f;
     });
-    const levels = vars.map((v) => new Map((v.categorical?.levels ?? []).map((l, i) => [l, i])));
+    let out: TableColumn[];
+    try {
+      out = vars.map((v, j) => {
+        switch (v.columnKind) {
+          case "number":
+            return { kind: "number", values: new Float64Array(count), missing: new Uint8Array(count) };
+          case "bigint":
+            return { kind: "bigint", values: v.type === "uint64" ? new BigUint64Array(count) : new BigInt64Array(count), missing: new Uint8Array(count) };
+          case "dictionary":
+            return { kind: "dictionary", codes: new Uint32Array(count), values: fixed[j] ? [...fixed[j].levels] : [], missing: new Uint8Array(count) };
+          default:
+            return { kind: "string", values: new Array<string | Uint8Array>(count), missing: new Uint8Array(count) };
+        }
+      });
+    } catch (e) {
+      if (e instanceof RangeError) throw dtaError("DTA_TOO_LARGE", `${count} rows do not fit in memory here; read fewer at a time`, e);
+      throw e;
+    }
+    const levels = fixed.map((f) => f?.codes ?? new Map<string, number>());
     const fields = Uint32Array.from(distinct);
     const modes = Uint8Array.from(distinct, (k) => this.modes[k]);
     // The file row of output row `i`, for messages.
@@ -808,20 +831,24 @@ export class ParquetReader implements TableReader {
    * in the output (`at`, `n`) and the ranges it reads, as start, count,
    * start, count..., at most `STEP` rows a call.
    */
-  private calls(ranges: [number, number][]): { at: number; n: number; ranges: number[] }[] {
-    const out: { at: number; n: number; ranges: number[] }[] = [];
+  private *calls(ranges: [number, number][]): Generator<{ at: number; n: number; ranges: number[] }> {
+    // Made one at a time: a footer can claim rows enough that a list of
+    // every call would fill the heap before the first call finds them missing.
+    let last: { at: number; n: number; ranges: number[] } | undefined;
     let at = 0;
     for (const [start, count] of ranges) {
       for (const [from, take] of this.pieces(start, count)) {
-        const last = out[out.length - 1];
         if (last && last.n + take <= STEP) {
           last.ranges.push(start + from, take);
           last.n += take;
-        } else out.push({ at, n: take, ranges: [start + from, take] });
+        } else {
+          if (last) yield last;
+          last = { at, n: take, ranges: [start + from, take] };
+        }
         at += take;
       }
     }
-    return out;
+    if (last) yield last;
   }
 
   /**
@@ -830,8 +857,8 @@ export class ParquetReader implements TableReader {
    * parts, so that each holds at most `STEP` rows and a page is rarely
    * decoded twice.
    */
-  private pieces(start: number, count: number): [number, number][] {
-    const out: [number, number][] = [];
+  private *pieces(start: number, count: number): Generator<[number, number]> {
+    let last: [number, number] | undefined;
     const end = start + count;
     let at = start;
     const groups = this.groups;
@@ -840,15 +867,17 @@ export class ParquetReader implements TableReader {
       const groupEnd = Math.min(end, g.firstRow + g.rows);
       if (groupEnd <= at) continue;
       while (at < groupEnd) {
-        const last = out[out.length - 1];
         const take = Math.min(groupEnd - at, STEP);
         if (last && last[0] + last[1] === at - start && last[1] + take <= STEP) last[1] += take;
-        else out.push([at - start, take]);
+        else {
+          if (last) yield last;
+          last = [at - start, take];
+        }
         at += take;
       }
       if (at >= end) break;
     }
-    return out;
+    if (last) yield last;
   }
 
   /** The first row group that ends after row `row` (binary search). */
