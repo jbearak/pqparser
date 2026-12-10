@@ -611,7 +611,7 @@ impl Mending {
         Some(ParquetMetaDataReader::decode_metadata(footer).map_err(|e| e.to_string()))
     }
 
-    /// Take `n` bytes from what is left, or `None` (and nothing left) when they are not.
+    /// Take `n` bytes from what is left; when they are not there, `None`, and the mending is spent.
     fn charge(&mut self, n: usize) -> Option<()> {
         match self.left.checked_sub(n) {
             Some(left) => {
