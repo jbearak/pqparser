@@ -214,6 +214,15 @@ test("pages that hold fewer values than the footer says are an error, not zeros"
   assert.equal(thrown(() => s.readColumns([0])).code, "DTA_CORRUPT");
 });
 
+test("a page that holds more values than its row group's rows is an error, not the next group's first rows", () => {
+  // Two row groups of 3 rows, each chunk one page of 5 values: a whole read
+  // gave rows 3 and 4 as group 1's 13 and 14, and a window from row 3 gave 10 and 11.
+  const r = pq.openParquet(parquet({ rows: 3, groups: 2, values: 5, body: Buffer.from(Int32Array.from([10, 11, 12, 13, 14]).buffer) }));
+  for (const read of [() => r.readColumns([0]), () => r.readColumns([0], { start: 0, count: 6 }), () => r.readRowsAt([0, 3])]) {
+    assert.equal(thrown(read).code, "DTA_CORRUPT");
+  }
+});
+
 test("many text columns: the first read does not scan the schema once per column", () => {
   const leaves = Array.from({ length: 40000 }, (_, k) => ({ name: `c${k}`, type: BYTE_ARRAY, rep: 1, ct: 0 }));
   const r = pq.openParquet(parquet({ rows: 1, schema: leaves, body: Buffer.from([2, 0, 0, 0, 2, 1, 1, 0, 0, 0, 0x61]) }));

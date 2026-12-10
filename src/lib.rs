@@ -292,7 +292,8 @@ impl ChunkReader for Host {
 
 /// Where arrow-rs is in a column chunk that it reads by walking its page
 /// headers (no offset index; a leaf that does not repeat): the last header
-/// checked, its body, the next header, and whether a data page has been read.
+/// checked, its body, the next header, whether a data page has been read,
+/// the values of the data pages read, and its row group's rows.
 struct Walk {
     start: u64,
     end: u64,
@@ -300,6 +301,8 @@ struct Walk {
     body: u64,
     next: u64,
     data: bool,
+    values: u64,
+    rows: u64,
 }
 
 thread_local! {
@@ -327,7 +330,8 @@ fn walked_chunks(meta: &ParquetMetaData) -> Vec<Walk> {
             if start == end {
                 continue;
             }
-            chunks.push(Walk { start, end, last: u64::MAX, body: u64::MAX, next: start, data: false });
+            let rows = rg.num_rows().max(0) as u64;
+            chunks.push(Walk { start, end, last: u64::MAX, body: u64::MAX, next: start, data: false, values: 0, rows });
         }
     }
     chunks.sort_unstable_by_key(|w| w.start);
@@ -336,8 +340,10 @@ fn walked_chunks(meta: &ParquetMetaData) -> Vec<Walk> {
 
 /// An error if arrow-rs, opening the file at `at`, is at a page header of a
 /// chunk `WALKED` follows that it may not read: one this reader does not
-/// check, a V2 header whose rows are not its values, or a dictionary page
-/// after a data page. arrow-rs opens a chunk at its start, then at each
+/// check, a V2 header whose rows are not its values, a data page that takes
+/// the chunk past its row group's rows (arrow-rs would read the rest as the
+/// next group's first rows, in a read that starts before it), or a
+/// dictionary page after a data page. arrow-rs opens a chunk at its start, then at each
 /// next header, or again at the last header or its body.
 fn check_walked(len: u64, at: u64) -> parquet::errors::Result<()> {
     WALKED.with(|w| {
@@ -352,7 +358,7 @@ fn check_walked(len: u64, at: u64) -> parquet::errors::Result<()> {
             return Ok(());
         }
         if at == c.start {
-            c.data = false;
+            (c.data, c.values) = (false, 0);
         } else if at != c.next {
             return Err(general(format!("arrow-rs read a page header at byte {at}, where none begins")));
         }
@@ -367,7 +373,13 @@ fn check_walked(len: u64, at: u64) -> parquet::errors::Result<()> {
         };
         match header.ty {
             0 | 3 if header.rows.is_some_and(|r| Some(r) != header.values) => return fail("a V2 page whose rows are not its values"),
-            0 | 3 => c.data = true,
+            0 | 3 => {
+                c.values += header.values.map_or(0, |v| v.max(0) as u64);
+                if c.values > c.rows {
+                    return fail("its values take its column chunk past its row group's rows");
+                }
+                c.data = true;
+            }
             2 if c.data => return fail("a dictionary page after a data page"),
             2 => {}
             _ => return fail("not a data or dictionary page"),
@@ -822,12 +834,23 @@ fn chunk_range(c: &parquet::file::metadata::ColumnChunkMetaData) -> Option<(i64,
     (start >= 0 && size >= 0).then(|| (start, start.saturating_add(size)))
 }
 
+/// The most column chunks a file may have. JavaScript keeps about 160
+/// bytes of objects for each one it opens (and twice that while it
+/// opens), past what the module's budget bounds: a footer of 4 million
+/// chunks took 1.9 GB of JavaScript heap, and a heap smaller than that
+/// ended Node, which no caller can catch.
+const MAX_CHUNKS: usize = 1_000_000;
+
 /// An error unless each row group's rows are 0 to `i32::MAX` (arrow-rs
 /// counts rows in usize and isize, 32 bits in wasm32: a row group of 2^31
 /// rows read none, and one of 3 * (2^31 - 1) read nulls for its last
 /// rows), and the column chunks share no bytes (each would be decoded again
-/// for every chunk that holds it).
+/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks.
 fn check_layout(meta: &ParquetMetaData) -> Result<(), Fail> {
+    let chunks = meta.row_groups().iter().map(|g| g.columns().len()).fold(0usize, usize::saturating_add);
+    if chunks > MAX_CHUNKS {
+        return Err(Fail(-3.0, format!("the file has {chunks} column chunks, more than the {MAX_CHUNKS} this reader opens")));
+    }
     let mut total = 0i64;
     for (g, rg) in meta.row_groups().iter().enumerate() {
         let rows = rg.num_rows();
@@ -2589,6 +2612,11 @@ mod tests {
         assert_eq!(code(&meta(&[(-1, 4, 100)])).unwrap().0, -1.0);
         assert_eq!(code(&meta(&[(i64::from(i32::MAX) + 1, 4, 100)])).unwrap().0, -3.0);
         assert_eq!(code(&meta(&[(10, 4, -1)])).unwrap().0, -1.0);
+        // At most `MAX_CHUNKS` column chunks: JavaScript holds objects for each.
+        let many: Vec<_> = (0..=MAX_CHUNKS as i64).map(|k| (1, 4 + k, 1)).collect();
+        assert!(code(&meta(&many[1..])).is_none());
+        let (c, why) = code(&meta(&many)).unwrap();
+        assert!(c == -3.0 && why.contains("column chunks"), "{why}");
     }
 
     // A column of nulls only is `.` in every row, read as numbers or as
