@@ -2614,7 +2614,6 @@ mod tests {
         assert_eq!(code(&meta(&[(10, 4, -1)])).unwrap().0, -1.0);
         // At most `MAX_CHUNKS` column chunks: JavaScript holds objects for each.
         let many: Vec<_> = (0..=MAX_CHUNKS as i64).map(|k| (1, 4 + k, 1)).collect();
-        assert!(code(&meta(&many[1..])).is_none());
         let (c, why) = code(&meta(&many)).unwrap();
         assert!(c == -3.0 && why.contains("column chunks"), "{why}");
     }

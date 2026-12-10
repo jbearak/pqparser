@@ -214,13 +214,16 @@ test("pages that hold fewer values than the footer says are an error, not zeros"
   assert.equal(thrown(() => s.readColumns([0])).code, "DTA_CORRUPT");
 });
 
-test("a page that holds more values than its row group's rows is an error, not the next group's first rows", () => {
-  // Two row groups of 3 rows, each chunk one page of 5 values: a whole read
-  // gave rows 3 and 4 as group 1's 13 and 14, and a window from row 3 gave 10 and 11.
-  const r = pq.openParquet(parquet({ rows: 3, groups: 2, values: 5, body: Buffer.from(Int32Array.from([10, 11, 12, 13, 14]).buffer) }));
-  for (const read of [() => r.readColumns([0]), () => r.readColumns([0], { start: 0, count: 6 }), () => r.readRowsAt([0, 3])]) {
+test("pages that hold more values than their row group's rows are an error, not the next group's first rows", () => {
+  // Two row groups of 3 rows, each chunk two pages of 2 values: a whole read
+  // gave row 3 as group 1's 13, and a window from row 3 gave group 2's 10.
+  const ints = (...v) => Buffer.from(Int32Array.from(v).buffer);
+  const r = pq.openParquet(parquet({ rows: 3, groups: 2, values: 2, body: ints(10, 11), after: dataPage(2, ints(12, 13)) }));
+  for (const read of [() => r.readColumns([0]), () => r.readColumns([0], { start: 2, count: 1 }), () => r.readRowsAt([0, 3])]) {
     assert.equal(thrown(read).code, "DTA_CORRUPT");
   }
+  // A window within the second group, which reads only its first page, still reads.
+  assert.deepEqual([...r.readColumns([0], { start: 3, count: 1 })[0].values], [10]);
 });
 
 test("many text columns: the first read does not scan the schema once per column", () => {
