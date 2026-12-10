@@ -589,6 +589,12 @@ test("a footer that gives a field twice is refused, not read as one reader or an
   assert.match(e.message, /gives field 2 of a struct twice/);
   // And a column chunk's field given twice.
   assert.equal(thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: (t) => t.i64(5, 3) }))).code, "DTA_CORRUPT");
+  // And a field given twice after structs nested as deep as arrow-rs skips
+  // (64 from an unknown field, here inside a column chunk).
+  const deep = (t, n) => (n ? t.struct(1, (t) => deep(t, n - 1)) : t);
+  const nested = (t) => t.struct(100, (t) => deep(t, 60));
+  pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: nested }));
+  assert.match(thrown(() => pq.openParquet(parquet({ rows: 2, body: TWO, chunkMeta: nested, footer: (t) => t.i64(3, 2) }))).message, /gives field 3 of a struct twice/);
 });
 
 test("a repeated INT96 field does not stop a read of another INT96 column", () => {

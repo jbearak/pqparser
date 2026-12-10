@@ -909,29 +909,36 @@ fn footer_bytes(file: &Host) -> Result<Vec<u8>, String> {
 /// The footer, and the offset indexes when there are any and they read.
 fn load(file: &Host) -> Result<Loaded, Fail> {
     reserve_for_footer(file);
+    // The footer as the file has it, walked before it is decoded and let
+    // go; a footer that does not read gives arrow-rs's error, below.
+    let repeats = footer_bytes(file).ok().map(|footer| repeated_field(&footer));
     let loaded = mend(file)?;
-    // The footer as the file has it (`mend` keeps only a mended one).
-    if let Some(id) = repeated_field(&footer_bytes(file)?) {
-        return Err(format!("the footer gives field {id} of a struct twice, which Parquet readers read differently").into());
+    match repeats {
+        Some(Some(Some(id))) => {
+            return Err(format!("the footer gives field {id} of a struct twice, which Parquet readers read differently").into())
+        }
+        Some(None) => return Err("the footer could not be checked for fields given twice".into()),
+        _ => {}
     }
     check_layout(&loaded.meta)?;
     Ok(loaded)
 }
 
-/// A field id that some struct of the footer gives more than once, or
-/// `None`. arrow-rs takes the first of two schema lists and pyarrow the
-/// last, so one file would read as different columns in each.
-fn repeated_field(footer: &[u8]) -> Option<i16> {
-    let mut t = Thrift { b: footer, at: 0 };
-    t.repeated_in(12, 0).unwrap_or(None)
+/// Whether some struct of the footer gives a field more than once (its
+/// id), or `None` when the footer does not walk to its end. arrow-rs takes
+/// the first of two schema lists and pyarrow the last, so one file would
+/// read as different columns in each.
+fn repeated_field(footer: &[u8]) -> Option<Option<i16>> {
+    Thrift { b: footer, at: 0 }.repeated_in(12, 0)
 }
 
 impl Thrift<&[u8]> {
     /// Skip a value of type `ty`, as `skip` does, and give a field id that
-    /// a struct within it repeats. `None` when the bytes do not read; the
-    /// footer read already, so the walk only stops there.
+    /// a struct within it repeats; `None` when the bytes do not read. Deeper
+    /// than `skip`: arrow-rs skips an unknown field 64 deep from that field,
+    /// which may itself be a dozen deep.
     fn repeated_in(&mut self, ty: u8, depth: usize) -> Option<Option<i16>> {
-        if depth > 64 {
+        if depth > 128 {
             return None;
         }
         match ty {
@@ -941,7 +948,7 @@ impl Thrift<&[u8]> {
                 if !matches!(x & 0x0f, 9..=12) {
                     // No structs inside: skipped as `skip` does.
                     for _ in 0..n {
-                        self.skip(x & 0x0f, false, depth + 1)?;
+                        self.skip(x & 0x0f, false, 0)?;
                     }
                     return Some(None);
                 }
@@ -993,12 +1000,12 @@ impl Thrift<&[u8]> {
                             return Some(Some(id));
                         }
                     } else {
-                        self.skip(t, true, depth + 1)?;
+                        self.skip(t, true, 0)?;
                     }
                 }
                 Some(None)
             }
-            _ => self.skip(ty, false, depth).map(|_| None),
+            _ => self.skip(ty, false, 0).map(|_| None),
         }
     }
 }
