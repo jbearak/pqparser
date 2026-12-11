@@ -680,8 +680,9 @@ struct State {
     seconds_stream: Option<Stream>,
 }
 
-/// A reader of a plan's rows from row `done` of them on (`None`: of one
-/// call's rows, which no call goes on from), for the top-level
+/// A reader of a plan's rows from row `done` of them on to row `end` of
+/// them (`done` `None`: of one call's rows, which no call goes on from),
+/// for the top-level
 /// `fields` read as `modes`, and the rows of a batch it gave that a call
 /// did not take. A reader made for each call decoded a page again in every
 /// call that reached it: a page of 2 million rows was fetched and decoded
@@ -690,6 +691,7 @@ struct Stream {
     fields: Vec<usize>,
     modes: Vec<u8>,
     done: Option<u64>,
+    end: u64,
     reader: ParquetRecordBatchReader,
     pending: Option<arrow_array::RecordBatch>,
 }
@@ -1616,16 +1618,31 @@ fn drop_unknown_logical(footer: &[u8]) -> Option<Vec<u8>> {
 
 /// The footer without the text annotations (STRING, ENUM and JSON, as
 /// logical or converted types), so that arrow-rs reads text as bytes.
-/// With `all` false, only JSON's. A BYTE_ARRAY's DECIMAL annotation (and
-/// its scale and precision) goes too, for `byte_decimals` to read.
+/// With `all` false, only JSON's. A top-level BYTE_ARRAY's DECIMAL
+/// annotation (and its scale and precision) goes too, for `byte_decimals`
+/// to read (`arrow_meta` reads only those as bytes).
 fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
+    // The children each open group has yet to give: the depth of the element.
+    let mut open: Vec<i32> = Vec::new();
     rewrite_schema(footer, |fields| {
+        let depth = open.len();
+        if let Some(left) = open.last_mut() {
+            *left -= 1;
+        }
+        let children = fields.iter().find(|f| (f.0, f.1) == (5, 5)).and_then(|(_, _, v)| Thrift { b: &v[..], at: 0 }.i32()).unwrap_or(0);
+        if children > 0 {
+            open.push(children);
+        } else {
+            while open.last() == Some(&0) {
+                open.pop();
+            }
+        }
         let text = fields.iter().any(|(id, ty, v)| match (id, ty) {
             (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 12 || (all && matches!(k, 1 | 4))),
             (6, 5) => Thrift { b: &v[..], at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
             _ => false,
         });
-        let bytes = fields.iter().any(|(id, ty, v)| (*id, *ty) == (1, 5) && Thrift { b: &v[..], at: 0 }.i32() == Some(6));
+        let bytes = depth == 1 && fields.iter().any(|(id, ty, v)| (*id, *ty) == (1, 5) && Thrift { b: &v[..], at: 0 }.i32() == Some(6));
         let decimal = bytes
             && fields.iter().any(|(id, ty, v)| match (id, ty) {
                 (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 5),
@@ -2199,19 +2216,25 @@ fn add_bytes(
                 t => return Err(Fail(-2.0, format!("column \"{}\": a dictionary of {t} is not read as text", col.name))),
             })
         };
-        let mut remap = vec![u32::MAX; values.len()];
+        // Each dictionary code's code here, in a list as long as the
+        // dictionary, or (a dictionary larger than the batch, as one kept
+        // from an earlier call of a read is) in a map as long as the batch.
+        let small = values.len() <= 2 * d.len();
+        let mut list = if small { vec![u32::MAX; values.len()] } else { Vec::new() };
+        let mut map = std::collections::HashMap::new();
         let codes = codes.get_or_insert_with(Vec::new);
         for k in d.keys().iter() {
             codes.push(match k {
                 None => u32::MAX,
                 Some(k) => {
                     let k = k as usize;
-                    if remap[k] == u32::MAX {
-                        remap[k] = ends.len() as u32;
+                    let slot = if small { &mut list[k] } else { map.entry(k).or_insert(u32::MAX) };
+                    if *slot == u32::MAX {
+                        *slot = ends.len() as u32;
                         put(bytes, value(k)?);
                         ends.push(bytes.len() as u32);
                     }
-                    remap[k]
+                    *slot
                 }
             });
         }
@@ -2571,13 +2594,28 @@ fn stream_rows(
     mut each: impl FnMut(&arrow_array::RecordBatch, usize) -> Result<(), Fail>,
 ) -> Result<usize, Fail> {
     let count: u64 = ranges.iter().map(|r| r.1).sum();
-    if !slot.as_ref().is_some_and(|s| s.done == Some(at) && s.fields == fields && s.modes == key) {
+    if !slot.as_ref().is_some_and(|s| s.done == Some(at) && at + count <= s.end && s.fields == fields && s.modes == key) {
         *slot = None;
         // The plan from `at` on, when it begins with `ranges` (as each call
-        // of a read's does); else `ranges` alone, in a reader no call goes on from.
+        // of a read's does), to the end of the row group this call ends in
+        // (so that a batch's size is chosen again in each, as for a call);
+        // else `ranges` alone, in a reader no call goes on from.
         let mut rest = plan_from(plan, at);
         let planned = begins(&rest, ranges);
-        if !planned {
+        if planned {
+            let last = ranges.last().map_or(0, |r| r.0 + r.1 - 1);
+            let mut end = 0u64;
+            for g in meta.row_groups() {
+                end += g.num_rows().max(0) as u64;
+                if end > last {
+                    break;
+                }
+            }
+            rest.retain(|r| r.0 < end);
+            if let Some(r) = rest.last_mut() {
+                r.1 = r.1.min(end - r.0);
+            }
+        } else {
             rest = ranges.to_vec();
         }
         let (groups, select) = selection(meta, &rest);
@@ -2592,7 +2630,8 @@ fn stream_rows(
             .with_row_selection_policy(RowSelectionPolicy::Selectors)
             .build()
             .map_err(|e| e.to_string())?;
-        *slot = Some(Stream { fields: fields.to_vec(), modes: key.to_vec(), done: planned.then_some(at), reader, pending: None });
+        let end = at + total;
+        *slot = Some(Stream { fields: fields.to_vec(), modes: key.to_vec(), done: planned.then_some(at), end, reader, pending: None });
     }
     let stream = slot.as_mut().expect("set above");
     let mut got = 0usize;
@@ -2890,6 +2929,29 @@ mod tests {
         let many: Vec<_> = (0..=MAX_CHUNKS as i64).map(|k| (1, 4 + k, 1)).collect();
         let (c, why) = code(&meta(&many)).unwrap();
         assert!(c == -3.0 && why.contains("column chunks"), "{why}");
+    }
+
+    // Only a top-level BYTE_ARRAY DECIMAL loses its annotation: arrow-rs is
+    // told to read only those as bytes, and refused the whole schema when a
+    // nested one lost it too.
+    #[test]
+    fn only_top_level_byte_array_decimals_lose_their_annotation() {
+        use parquet::basic::ConvertedType;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+        let schema = parse_message_type(
+            "message s { required binary d (DECIMAL(5,1)); optional group l (LIST) { repeated group list { optional binary element (DECIMAL(5,1)); } } required int32 x; }",
+        )
+        .unwrap();
+        let mut file = Vec::new();
+        SerializedFileWriter::new(&mut file, Arc::new(schema), Default::default()).unwrap().close().unwrap();
+        let n = file.len();
+        let length = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
+        let footer = drop_text(&file[n - 8 - length..n - 8], false).unwrap();
+        let meta = ParquetMetaDataReader::decode_metadata(&footer).unwrap();
+        let descr = meta.file_metadata().schema_descr();
+        let converted: Vec<_> = (0..descr.num_columns()).map(|l| descr.column(l).converted_type()).collect();
+        assert_eq!(converted, [ConvertedType::NONE, ConvertedType::DECIMAL, ConvertedType::NONE]);
     }
 
     // A column of nulls only is `.` in every row, read as numbers or as

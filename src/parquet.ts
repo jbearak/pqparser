@@ -720,14 +720,10 @@ export class ParquetReader implements TableReader {
   readRows(start: number, count: number, columns?: readonly (number | string)[]): TableCell[][] {
     const idx = columns ? columns.map((c) => this.index(c)) : this.all();
     this.rows(start, count);
+    // 2^32 rows or more, which an array does not hold: refused before any is read.
+    if (count >= 2 ** 32) throw dtaError("DTA_TOO_LARGE", `${count} rows do not fit in memory here; read fewer at a time`);
     const cols = this.gather(idx, [[start, count]]);
-    try {
-      return Array.from({ length: count }, (_, i) => cols.map((c) => cellOf(c, i)));
-    } catch (e) {
-      // 2^32 rows or more, which an array does not hold (with no columns, none were read).
-      if (e instanceof RangeError) throw dtaError("DTA_TOO_LARGE", `${count} rows do not fit in memory here; read fewer at a time`, e);
-      throw e;
-    }
+    return Array.from({ length: count }, (_, i) => cols.map((c) => cellOf(c, i)));
   }
 
   /** The rows listed, in their order (repeats allowed), as `readRows` gives them. They are read together, each page once. */
