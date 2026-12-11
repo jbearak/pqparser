@@ -564,6 +564,8 @@ export class ParquetReader implements TableReader {
     if (nested !== "error") throw dtaError("DTA_INVALID", `nested must be "error" (pqparser does not skip nested columns), not ${JSON.stringify(nested)}`, undefined, TypeError);
     const cache = options.pageCacheBytes ?? 0;
     if (!Number.isFinite(cache) || cache < 0) throw dtaError("DTA_INVALID", `pageCacheBytes must be 0 or more, not ${cache}`, undefined, RangeError);
+    // A fractional length gave `read` fractional offsets.
+    if (!Number.isSafeInteger(length) || length < 0) throw dtaError("DTA_INVALID", `length must be a whole number of bytes, 0 or more, not ${length}`, undefined, RangeError);
     const core = new Core(read);
     core.call((x) => x.pq_open(length));
     core.call((x) => x.pq_meta());

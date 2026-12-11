@@ -17,6 +17,19 @@ test("options: table-viewer's are accepted; nested \"skip\" and bad values are r
   assert.throws(() => pq.openParquet(bytes, { pageCacheBytes: -1 }), code("DTA_INVALID"));
 });
 
+test("a length that is not a whole number of bytes is refused before any read", () => {
+  // A length of n + 0.5 had the footer read at offset n - 7.5.
+  for (const length of [bytes.length + 0.5, -1, NaN, Infinity, 2 ** 53]) {
+    const offsets = [];
+    const read = (into, at) => {
+      offsets.push(at);
+      into.set(bytes.subarray(at, at + into.length));
+    };
+    assert.throws(() => new pq.ParquetReader(read, length), (e) => e.code === "DTA_INVALID" && e instanceof RangeError, `${length}`);
+    assert.deepEqual(offsets, [], `${length}`);
+  }
+});
+
 test("errors carry 1.1.0's codes and classes", () => {
   const a = pq.openParquet(bytes, OPTIONS);
   const b = old.openParquet(bytes, OPTIONS);
