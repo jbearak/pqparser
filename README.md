@@ -169,6 +169,9 @@ its size:
   decoded again for every chunk that holds it), and so are row groups of
   negative rows or of more than 2^31 − 1 (arrow-rs counts rows in 32 bits
   in wasm, and read such row groups wrong).
+- A column chunk whose `file_path` names another file (as in a
+  dataset's `_metadata` file) is refused with `DTA_CORRUPT`, as 1.1.0
+  refuses it. Read here, its offsets would give this file's bytes.
 - A file of more than 1,000,000 column chunks (row groups times leaf
   columns) is refused with `DTA_TOO_LARGE`. JavaScript keeps about 160
   bytes for each chunk it opens, past the module's budget; a footer of
