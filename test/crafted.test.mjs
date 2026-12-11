@@ -337,6 +337,31 @@ test("a whole read of one large page fetches and decodes it once, not once per c
   assert.deepEqual([...r.readColumns([0])[0].values], [...c.values]);
 });
 
+test("INT96 timestamps in one large page are fetched about twice in a whole read, and one past 2262 in a later call is still refused", () => {
+  // The values are read again in seconds to find those nanoseconds do not
+  // hold; that second reader too was made anew for every call.
+  const n = (1 << 18) + 3;
+  const file = (lastDay) => {
+    const body = Buffer.alloc(12 * n);
+    for (let i = 0; i < n; i++) body.writeUInt32LE(i === n - 1 ? lastDay : 2440588, 12 * i + 8);
+    return parquet({ rows: n, values: n, schema: [{ name: "t", type: 3, rep: 0 }], type: 3, body });
+  };
+  const b = file(2440589);
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  read = 0;
+  const [c] = r.readColumns([0]);
+  assert.ok(read < 2.5 * b.length, `${read} bytes read of a file of ${b.length}`);
+  assert.deepEqual([c.values[0], c.values[n - 1]], [0n, 86400000000000n]);
+  // 9999-12-31 in the last row, the second call's.
+  const e = thrown(() => pq.openParquet(file(5373484)).readColumns([0]));
+  assert.equal(e.code, "DTA_INVALID", e.message);
+  assert.match(e.message, new RegExp(`row ${n} is \\d+ seconds from 1970`));
+});
+
 test("text found not to be UTF-8 in a later call of a read is mended there, the rows before kept", () => {
   // One page of 2^18 + 3 values, the last not UTF-8: the read goes on from
   // the call that found it with text read as bytes.

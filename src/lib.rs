@@ -676,6 +676,8 @@ struct State {
     /// `pq_plan`), and arrow-rs's reader of them, kept from call to call.
     plan: Vec<(u64, u64)>,
     stream: Option<Stream>,
+    /// The same for the INT96 columns in seconds (see `check_int96`).
+    seconds_stream: Option<Stream>,
 }
 
 /// A reader of a plan's rows from row `done` of them on (`None`: of one
@@ -784,6 +786,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
                     directory: Vec::new(),
                     plan: Vec::new(),
                     stream: None,
+                    seconds_stream: None,
                 })
             });
             0.0
@@ -2518,21 +2521,70 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
     if selection(&meta, ranges).0.is_empty() || count == 0 {
         return Ok(outs);
     }
-    let resume = state.stream.as_ref().is_some_and(|s| s.done == Some(at) && s.fields == fields && s.modes == modes);
-    if !resume {
-        state.stream = None;
+    let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
+    let scales: Vec<Option<i8>> = fields.iter().map(|&f| byte_decimal_scale(&meta, f)).collect();
+    let plan = std::mem::take(&mut state.plan);
+    let got = stream_rows(&mut state.stream, state.file, arrow, &meta, &plan, fields, modes, ranges, at, |batch, got| {
+        let before = text(&outs);
+        for (k, out) in outs.iter_mut().enumerate() {
+            let col = Column { name: names[k], ranges, at: got };
+            let decimals = scales[k].map(|s| byte_decimals(batch.column(k).as_ref(), s, &col)).transpose()?;
+            let a = decimals.as_ref().map_or(batch.column(k).as_ref(), |d| d as &dyn Array);
+            match out {
+                Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
+                Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,
+                Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
+            }
+        }
+        Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
+        Ok(())
+    });
+    let checked = got.and_then(|got| {
+        if got as u64 != count {
+            return Err(Fail(
+                -1.0,
+                format!("the file holds {got} of the {count} rows asked for: its pages hold fewer values than its footer says"),
+            ));
+        }
+        check_int96(state, &plan, fields, &names, &outs, ranges, at)
+    });
+    state.plan = plan;
+    checked?;
+    Ok(outs)
+}
+
+/// Give `each` the next `ranges`' rows (the plan's from row `at` of them on)
+/// of the top-level `fields` (`key` telling reads of them apart), batch by
+/// batch with the rows given before it, from the reader in `slot` when it
+/// goes on from there, else from a new one; the rows given.
+#[allow(clippy::too_many_arguments)]
+fn stream_rows(
+    slot: &mut Option<Stream>,
+    file: Host,
+    arrow: ArrowReaderMetadata,
+    meta: &ParquetMetaData,
+    plan: &[(u64, u64)],
+    fields: &[usize],
+    key: &[u8],
+    ranges: &[(u64, u64)],
+    at: u64,
+    mut each: impl FnMut(&arrow_array::RecordBatch, usize) -> Result<(), Fail>,
+) -> Result<usize, Fail> {
+    let count: u64 = ranges.iter().map(|r| r.1).sum();
+    if !slot.as_ref().is_some_and(|s| s.done == Some(at) && s.fields == fields && s.modes == key) {
+        *slot = None;
         // The plan from `at` on, when it begins with `ranges` (as each call
         // of a read's does); else `ranges` alone, in a reader no call goes on from.
-        let mut rest = plan_from(&state.plan, at);
+        let mut rest = plan_from(plan, at);
         let planned = begins(&rest, ranges);
         if !planned {
             rest = ranges.to_vec();
         }
-        let (groups, select) = selection(&meta, &rest);
+        let (groups, select) = selection(meta, &rest);
         let total: u64 = rest.iter().map(|r| r.1).sum();
-        let batch = batch_rows(&meta, fields, &groups).min(total);
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(state.file, arrow)
-            .with_projection(ProjectionMask::roots(schema, fields.iter().copied()))
+        let batch = batch_rows(meta, fields, &groups).min(total);
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow)
+            .with_projection(ProjectionMask::roots(meta.file_metadata().schema_descr(), fields.iter().copied()))
             .with_row_groups(groups)
             .with_row_selection(RowSelection::from(select))
             .with_batch_size(batch as usize)
@@ -2540,13 +2592,10 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
             .with_row_selection_policy(RowSelectionPolicy::Selectors)
             .build()
             .map_err(|e| e.to_string())?;
-        let done = planned.then_some(at);
-        state.stream = Some(Stream { fields: fields.to_vec(), modes: modes.to_vec(), done, reader, pending: None });
+        *slot = Some(Stream { fields: fields.to_vec(), modes: key.to_vec(), done: planned.then_some(at), reader, pending: None });
     }
-    let stream = state.stream.as_mut().expect("set above");
+    let stream = slot.as_mut().expect("set above");
     let mut got = 0usize;
-    let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
-    let scales: Vec<Option<i8>> = fields.iter().map(|&f| byte_decimal_scale(&meta, f)).collect();
     while (got as u64) < count {
         let batch = match stream.pending.take() {
             Some(b) => b,
@@ -2560,30 +2609,11 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
         if need < batch.num_rows() {
             stream.pending = Some(batch.slice(need, batch.num_rows() - need));
         }
-        let batch = batch.slice(0, need);
-        let before = text(&outs);
-        for (k, out) in outs.iter_mut().enumerate() {
-            let col = Column { name: names[k], ranges, at: got };
-            let decimals = scales[k].map(|s| byte_decimals(batch.column(k).as_ref(), s, &col)).transpose()?;
-            let a = decimals.as_ref().map_or(batch.column(k).as_ref(), |d| d as &dyn Array);
-            match out {
-                Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
-                Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,
-                Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
-            }
-        }
-        Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
+        each(&batch.slice(0, need), got)?;
         got += need;
     }
     stream.done = stream.done.map(|d| d + got as u64);
-    if got as u64 != count {
-        return Err(Fail(
-            -1.0,
-            format!("the file holds {got} of the {count} rows asked for: its pages hold fewer values than its footer says"),
-        ));
-    }
-    check_int96(state, fields, &names, &outs, ranges, count)?;
-    Ok(outs)
+    Ok(got)
 }
 
 /// The top-level field `k`'s physical type, unless it is a group.
@@ -2596,7 +2626,15 @@ fn physical(meta: &ParquetMetaData, k: usize) -> Option<parquet::basic::Type> {
 /// not hold (before 1677 or after 2262, as Spark writes 9999-12-31):
 /// arrow-rs wraps those around. The INT96 columns are read again in
 /// seconds, which hold them, and compared.
-fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out], ranges: &[(u64, u64)], count: u64) -> Result<(), Fail> {
+fn check_int96(
+    state: &mut State,
+    plan: &[(u64, u64)],
+    fields: &[usize],
+    names: &[&str],
+    outs: &[Out],
+    ranges: &[(u64, u64)],
+    at: u64,
+) -> Result<(), Fail> {
     let int96: Vec<usize> = (0..fields.len()).filter(|&k| physical(&state.meta, fields[k]) == Some(parquet::basic::Type::INT96)).collect();
     if int96.is_empty() {
         return Ok(());
@@ -2622,20 +2660,9 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
         state.seconds = Some(ArrowReaderMetadata::try_new(state.meta.clone(), options.with_schema(schema)).map_err(|e| e.to_string())?);
     }
     let seconds = state.seconds.clone().expect("set above");
-    let descr = state.meta.file_metadata().schema_descr();
-    let (groups, select) = selection(&state.meta, ranges);
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(state.file, seconds)
-        .with_projection(ProjectionMask::roots(descr, int96.iter().map(|&k| fields[k])))
-        .with_row_groups(groups)
-        .with_row_selection(RowSelection::from(select))
-        .with_batch_size(count.clamp(1, BATCH) as usize)
-        // Skip the rows between those asked for: a mask would decode them.
-        .with_row_selection_policy(RowSelectionPolicy::Selectors)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut at = 0usize;
-    for batch in reader {
-        let batch = batch.map_err(|e| e.to_string())?;
+    let meta = state.meta.clone();
+    let columns: Vec<usize> = int96.iter().map(|&k| fields[k]).collect();
+    stream_rows(&mut state.seconds_stream, state.file, seconds, &meta, plan, &columns, &[], ranges, at, |batch, at| {
         for (j, &k) in int96.iter().enumerate() {
             let s = batch.column(j).as_primitive::<TimestampSecondType>();
             for i in 0..s.len() {
@@ -2654,8 +2681,8 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
                 }
             }
         }
-        at += batch.num_rows();
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2687,12 +2714,16 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
                 state.lossy = true;
                 state.arrow = None;
                 state.stream = None;
+                state.seconds_stream = None;
                 read(state, &fields, &modes, &ranges, at)
             }
             r => r,
         }
         // A reader that failed is not gone on from.
-        .inspect_err(|_| state.stream = None)?;
+        .inspect_err(|_| {
+            state.stream = None;
+            state.seconds_stream = None;
+        })?;
         drop(meter);
         // The directory: per column, its kind and five (pointer, length)
         // pairs; lengths count elements.
@@ -2751,6 +2782,7 @@ pub unsafe extern "C" fn pq_plan(ranges: *const u8, r: usize) -> f64 {
         if r == 0 { Vec::new() } else { std::slice::from_raw_parts(ranges, 16 * r).chunks(16).map(|p| (f(&p[..8]), f(&p[8..]))).collect() };
     with_state(|state| {
         state.stream = None;
+        state.seconds_stream = None;
         state.plan = plan;
         Ok(0.0)
     })
