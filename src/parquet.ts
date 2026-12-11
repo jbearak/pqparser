@@ -763,16 +763,15 @@ export class ParquetReader implements TableReader {
     }
     // Codecs the module does not read are named before any read.
     const groups = this.groups;
-    if (this.info.compression.some((c) => !CODECS.has(c))) {
+    if (count > 0 && this.info.compression.some((c) => !CODECS.has(c))) {
       // The row groups the ranges reach, in one pass over both (each in row
       // order): one pass for each group and range in turn took time of their
-      // product.
+      // product. With rows to read, no range is empty.
       const reached: number[] = [];
-      const read = ranges.filter(([, n]) => n > 0);
-      for (let g = 0, i = 0; g < groups.length && i < read.length; g++) {
+      for (let g = 0, i = 0; g < groups.length && i < ranges.length; g++) {
         const { firstRow, rows } = groups[g];
-        while (i < read.length && read[i][0] + read[i][1] <= firstRow) i++;
-        if (i < read.length && read[i][0] < firstRow + rows) reached.push(g);
+        while (i < ranges.length && ranges[i][0] + ranges[i][1] <= firstRow) i++;
+        if (i < ranges.length && ranges[i][0] < firstRow + rows) reached.push(g);
       }
       for (const [j, k] of distinct.entries()) {
         for (const g of reached) {
