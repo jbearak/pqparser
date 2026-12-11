@@ -683,7 +683,8 @@ fn result(bytes: Vec<u8>) {
 }
 
 /// An error: its message, and -1 (the file is damaged), -2 (the column
-/// cannot be read so) or -3 (the file is larger than this reader reads).
+/// cannot be read so), -3 (the file is larger than this reader reads) or
+/// -4 (a value is beyond what the column, read so, holds: a RangeError).
 struct Fail(f64, String);
 
 impl From<String> for Fail {
@@ -1590,7 +1591,8 @@ fn drop_unknown_logical(footer: &[u8]) -> Option<Vec<u8>> {
 
 /// The footer without the text annotations (STRING, ENUM and JSON, as
 /// logical or converted types), so that arrow-rs reads text as bytes.
-/// With `all` false, only JSON's.
+/// With `all` false, only JSON's. A BYTE_ARRAY's DECIMAL annotation (and
+/// its scale and precision) goes too, for `byte_decimals` to read.
 fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
     rewrite_schema(footer, |fields| {
         let text = fields.iter().any(|(id, ty, v)| match (id, ty) {
@@ -1598,8 +1600,18 @@ fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
             (6, 5) => Thrift { b: &v[..], at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
             _ => false,
         });
+        let bytes = fields.iter().any(|(id, ty, v)| (*id, *ty) == (1, 5) && Thrift { b: &v[..], at: 0 }.i32() == Some(6));
+        let decimal = bytes
+            && fields.iter().any(|(id, ty, v)| match (id, ty) {
+                (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 5),
+                (6, 5) => Thrift { b: &v[..], at: 0 }.i32() == Some(5),
+                _ => false,
+            });
         if text {
             fields.retain(|f| f.0 != 6 && f.0 != 10);
+        }
+        if decimal {
+            fields.retain(|f| !matches!(f.0, 6 | 7 | 8 | 10));
         }
         Some(())
     })
@@ -2046,7 +2058,7 @@ fn decimal_numbers<T: DecimalType>(
     let at = values.len();
     let d = a.as_primitive::<T>();
     if let Some(i) = (0..d.len()).find(|&i| d.is_valid(i) && too_precise(wide(d.value(i)))) {
-        return Err(Fail(-2.0, format!(
+        return Err(Fail(-4.0, format!(
             "column \"{}\": the value {} in row {} has more than 15 significant digits, which a double cannot hold exactly; read the column as text to keep every digit",
             col.name,
             d.value_as_string(i),
@@ -2307,8 +2319,8 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
         roots[k].is_primitive()
             && (matches!(info.logical_type_ref(), Some(LogicalType::Json)) || info.converted_type() == parquet::basic::ConvertedType::JSON)
     };
-    let any_json = (0..roots.len()).any(json);
-    let meta = if state.lossy || any_json {
+    let bytes = (0..roots.len()).any(|k| json(k) || byte_decimal_scale(&state.meta, k).is_some());
+    let meta = if state.lossy || bytes {
         let footer = match &state.footer {
             Some(f) => f.clone(),
             None => footer_bytes(&state.file)?,
@@ -2340,11 +2352,65 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
                 let t = if coded(k) { DataType::Dictionary(Box::new(DataType::Int32), Box::new(text.clone())) } else { text };
                 Arc::new(f.as_ref().clone().with_data_type(t))
             }
+            // A BYTE_ARRAY DECIMAL as bytes, made decimals by `byte_decimals`:
+            // arrow-rs stopped (a panic) on a value of more bytes than its
+            // decimal type, though 5 in 20 bytes is still 5.
+            DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..)
+                if physical(&state.meta, k) == Some(parquet::basic::Type::BYTE_ARRAY) =>
+            {
+                Arc::new(f.as_ref().clone().with_data_type(DataType::Binary))
+            }
             _ => f.clone(),
         })
         .collect();
     let schema = Arc::new(arrow_schema::Schema::new(fields));
     ArrowReaderMetadata::try_new(meta, options.with_schema(schema)).map_err(|e| e.to_string())
+}
+
+/// The scale of top-level field `k` when it is a BYTE_ARRAY DECIMAL, which
+/// `arrow_meta` has arrow-rs read as bytes.
+fn byte_decimal_scale(meta: &ParquetMetaData, k: usize) -> Option<i8> {
+    if physical(meta, k) != Some(parquet::basic::Type::BYTE_ARRAY) {
+        return None;
+    }
+    let field = &meta.file_metadata().schema_descr().root_schema().get_fields()[k];
+    let info = field.get_basic_info();
+    match info.logical_type_ref() {
+        Some(LogicalType::Decimal(d)) => Some(d.scale as i8),
+        None if info.converted_type() == parquet::basic::ConvertedType::DECIMAL => Some(field.get_scale() as i8),
+        _ => None,
+    }
+}
+
+/// A BYTE_ARRAY DECIMAL's values, big-endian two's complement of 1 to 32
+/// bytes each (as 1.1.0 reads them), as 256-bit decimals.
+fn byte_decimals(a: &dyn Array, scale: i8, col: &Column) -> Result<arrow_array::Decimal256Array, Fail> {
+    let b = a.as_binary::<i32>();
+    let mut out = Vec::with_capacity(b.len());
+    for i in 0..b.len() {
+        let v = b.value(i);
+        if b.is_null(i) {
+            out.push(i256::ZERO);
+            continue;
+        }
+        if v.is_empty() || v.len() > 32 {
+            return Err(Fail(
+                -1.0,
+                format!(
+                    "column \"{}\", row {}: a DECIMAL value of {} bytes; it must take 1 to 32",
+                    col.name,
+                    file_row(col.ranges, col.at + i) + 1,
+                    v.len()
+                ),
+            ));
+        }
+        let mut be = if v[0] & 0x80 != 0 { [0xff; 32] } else { [0; 32] };
+        be[32 - v.len()..].copy_from_slice(v);
+        out.push(i256::from_be_bytes(be));
+    }
+    arrow_array::Decimal256Array::new(out.into(), b.nulls().cloned())
+        .with_precision_and_scale(arrow_schema::DECIMAL256_MAX_PRECISION, scale)
+        .map_err(|e| Fail(-1.0, format!("column \"{}\": {e}", col.name)))
 }
 
 /// Rows per batch, at most: what a batch gives back allows more work (see
@@ -2406,12 +2472,14 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
             .map_err(|e| e.to_string())?;
         let mut at = 0;
         let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
+        let scales: Vec<Option<i8>> = fields.iter().map(|&f| byte_decimal_scale(&meta, f)).collect();
         for batch in reader {
             let batch = batch.map_err(|e| e.to_string())?;
             let before = text(&outs);
             for (k, out) in outs.iter_mut().enumerate() {
-                let a = batch.column(k).as_ref();
                 let col = Column { name: names[k], ranges, at };
+                let decimals = scales[k].map(|s| byte_decimals(batch.column(k).as_ref(), s, &col)).transpose()?;
+                let a = decimals.as_ref().map_or(batch.column(k).as_ref(), |d| d as &dyn Array);
                 match out {
                     Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
                     Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,

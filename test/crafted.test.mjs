@@ -424,6 +424,7 @@ test("a DECIMAL of more digits than a double holds is refused, as in 1.1.0, not 
     const [ours, theirs] = [read(pq), read(old)];
     if (refused) {
       assert.equal(ours.code, "DTA_INVALID", `${v}: ${ours}`);
+      assert.ok(ours instanceof RangeError && theirs instanceof RangeError, `${v}: ${ours}`);
       assert.match(ours.message, new RegExp(`the value ${refused} in row 1 has more than 15 significant digits`));
       assert.equal(theirs.code, "DTA_INVALID");
     } else {
@@ -441,6 +442,31 @@ test("an empty row group whose codec is not read does not stop a read of the row
   assert.deepEqual(r.info.rowGroups.map((g) => g.rows), [1, 0, 1]);
   assert.deepEqual(r.readRows(0, 2), [[7], [7]]);
   assert.deepEqual([...r.readColumns([0])[0].values], [7, 7]);
+});
+
+test("a BYTE_ARRAY DECIMAL of more bytes than its type takes reads as 1.1.0 reads it, not stopping the reader", () => {
+  // 5 and -5 sign-extended to 20 bytes, 7 in 1: arrow-rs panicked on more
+  // than 16 bytes for DECIMAL(10, 0), and the reader stopped for good.
+  const ba = (b) => Buffer.concat([Buffer.from(Uint32Array.of(b.length).buffer), b]);
+  const five = Buffer.alloc(20);
+  five[19] = 5;
+  const minusFive = Buffer.alloc(20, 0xff);
+  minusFive[19] = 0xfb;
+  const file = (...values) => parquet({ rows: values.length, values: values.length, schema: [{ name: "d", type: BYTE_ARRAY, rep: 0, ct: 5, scale: 1, precision: 10 }], type: BYTE_ARRAY, body: Buffer.concat(values.map(ba)) });
+  const b = file(five, minusFive, Buffer.from([7]));
+  const r = pq.openParquet(b);
+  assert.deepEqual([...r.readColumns([0])[0].values], [0.5, -0.5, 0.7]);
+  assert.deepEqual([...r.readColumns([0])[0].values], [...old.openParquet(b).readColumns([0])[0].values]);
+  assert.deepEqual(r.readRows(2, 1), [[0.7]]);
+  // Of no bytes, or more than 32: damaged, as in 1.1.0, and the reader goes on.
+  for (const bad of [Buffer.alloc(0), Buffer.alloc(33)]) {
+    const r = pq.openParquet(file(Buffer.from([7]), bad));
+    const e = thrown(() => r.readColumns([0]));
+    assert.equal(e.code, "DTA_CORRUPT");
+    assert.match(e.message, new RegExp(`row 2: a DECIMAL value of ${bad.length} bytes; it must take 1 to 32`));
+    assert.equal(thrown(() => old.openParquet(file(Buffer.from([7]), bad)).readColumns([0])).message, e.message);
+    assert.deepEqual(r.readRows(0, 1), [[0.7]]);
+  }
 });
 
 test("a negative row count is refused", () => {
