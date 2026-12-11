@@ -370,6 +370,28 @@ test("a row group of more rows than wasm32 counts is refused, not read wrong", (
   assert.deepEqual(four.readRowsAt([g - 1, 2 ** 32 - 1]).map((row) => row[0]), [7, 7]);
 });
 
+test("a footer of more columns than the chunk cap, and no row groups, is refused, not opened until Node runs out of heap", () => {
+  // No row groups, so no column chunks for the 1M-chunk cap to count: 4.5
+  // million columns (a 104 MB file) ended Node at a 2 GB heap as it opened.
+  const footer = (n) => {
+    const head = new Thrift().i32(1, 1);
+    head.head(2, 9).listHead(n + 1, 12);
+    head.inner((t) => t.binary(4, "schema").i32(5, n));
+    const leaf = Buffer.from(new Thrift().i32(1, INT32).i32(3, 0).binary(4, "c").end());
+    const tail = new Thrift();
+    tail.last[0] = 2;
+    tail.i64(3, 0).head(4, 9).byte(0x0c); // an empty list of row groups
+    const meta = Buffer.concat([Buffer.from(head.b), Buffer.alloc(leaf.length * n).fill(leaf), Buffer.from(tail.end())]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32LE(meta.length);
+    return Buffer.concat([Buffer.from("PAR1"), meta, len, Buffer.from("PAR1")]);
+  };
+  const e = thrown(() => pq.openParquet(footer(1_000_001)));
+  assert.equal(e.code, "DTA_TOO_LARGE", e.message);
+  assert.match(e.message, /1000001 columns, more than the 1000000/);
+  assert.equal(pq.openParquet(footer(3)).variables.length, 3);
+});
+
 test("a negative row count is refused", () => {
   assert.equal(thrown(() => pq.openParquet(parquet({ rows: -5, body: Buffer.alloc(4) }))).code, "DTA_CORRUPT");
 });

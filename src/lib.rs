@@ -834,18 +834,20 @@ fn chunk_range(c: &parquet::file::metadata::ColumnChunkMetaData) -> Option<(i64,
     (start >= 0 && size >= 0).then(|| (start, start.saturating_add(size)))
 }
 
-/// The most column chunks a file may have. JavaScript keeps about 160
-/// bytes of objects for each one it opens (and twice that while it
-/// opens), past what the module's budget bounds: a footer of 4 million
-/// chunks took 1.9 GB of JavaScript heap, and a heap smaller than that
-/// ended Node, which no caller can catch.
+/// The most column chunks a file may have, and the most columns (leaf or
+/// top-level). JavaScript keeps about 160 bytes of objects for each chunk
+/// it opens (and twice that while it opens), and about 500 for each
+/// column, past what the module's budget bounds: a footer of 4 million
+/// chunks took 1.9 GB of JavaScript heap, and one of 3 million columns and
+/// no row groups (so no chunks) 1.5 GB; a heap smaller than that ended
+/// Node, which no caller can catch.
 const MAX_CHUNKS: usize = 1_000_000;
 
 /// An error unless each row group's rows are 0 to `i32::MAX` (arrow-rs
 /// counts rows in usize and isize, 32 bits in wasm32: a row group of 2^31
 /// rows read none, and one of 3 * (2^31 - 1) read nulls for its last
 /// rows), and the column chunks share no bytes (each would be decoded again
-/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks,
+/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks and columns,
 /// and every chunk is in this file: one whose `file_path` names another
 /// file (as a dataset's `_metadata` file does) would read this file's bytes
 /// at that file's offsets.
@@ -853,6 +855,11 @@ fn check_layout(meta: &ParquetMetaData) -> Result<(), Fail> {
     let chunks = meta.row_groups().iter().map(|g| g.columns().len()).fold(0usize, usize::saturating_add);
     if chunks > MAX_CHUNKS {
         return Err(Fail(-3.0, format!("the file has {chunks} column chunks, more than the {MAX_CHUNKS} this reader opens")));
+    }
+    let schema = meta.file_metadata().schema_descr();
+    let columns = schema.num_columns().max(schema.root_schema().get_fields().len());
+    if columns > MAX_CHUNKS {
+        return Err(Fail(-3.0, format!("the file has {columns} columns, more than the {MAX_CHUNKS} this reader opens")));
     }
     let mut total = 0i64;
     for (g, rg) in meta.row_groups().iter().enumerate() {
