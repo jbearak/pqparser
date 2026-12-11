@@ -305,7 +305,6 @@ struct Walk {
 /// Where a reader is in a chunk: the last header checked, its body, the
 /// next header, whether a data page has been read, and the values of the
 /// data pages read.
-#[derive(Clone, Copy)]
 struct Cursor {
     last: u64,
     body: u64,
@@ -396,11 +395,11 @@ fn check_walked(len: u64, at: u64) -> parquet::errors::Result<()> {
         if at >= end {
             return Ok(());
         }
-        SECONDS_WALKED.with(|s| {
-            let mut s = s.borrow_mut();
-            let c = if SECONDS_READING.with(|r| r.get()) { s.entry(k).or_insert(Cursor::new(start)) } else { &mut chunk.at };
-            walk_to(c, len, at, start, end, rows)
-        })
+        if SECONDS_READING.with(|r| r.get()) {
+            SECONDS_WALKED.with(|s| walk_to(s.borrow_mut().entry(k).or_insert(Cursor::new(start)), len, at, start, end, rows))
+        } else {
+            walk_to(&mut chunk.at, len, at, start, end, rows)
+        }
     })
 }
 
@@ -825,7 +824,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
         Ok(Loaded { meta, footer, ignored }) => {
             INDEXED.with(|x| *x.borrow_mut() = indexed_pages(&meta));
             WALKED.with(|x| *x.borrow_mut() = walked_chunks(&meta));
-            SECONDS_WALKED.with(|x| x.borrow_mut().clear());
+            SECONDS_WALKED.take();
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
                     file,
@@ -2881,6 +2880,7 @@ pub unsafe extern "C" fn pq_plan(ranges: *const u8, r: usize) -> f64 {
     with_state(|state| {
         state.stream = None;
         state.seconds_stream = None;
+        SECONDS_WALKED.take();
         state.plan = plan;
         Ok(0.0)
     })

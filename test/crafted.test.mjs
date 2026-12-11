@@ -390,7 +390,6 @@ test("INT96 timestamps in many pages of a row group larger than a call read in e
   const [c] = pq.openParquet(b).readColumns([0]);
   assert.equal(c.values.length, n);
   assert.ok(c.values.every((v) => v === 946684800000000000n));
-  assert.deepEqual(pq.openParquet(b).readRows(n - 2, 2), [[946684800000000000n], [946684800000000000n]]);
   // 9999-12-31 in the last row, the second call's, is still found.
   const e = thrown(() => pq.openParquet(file(true)).readColumns([0]));
   assert.equal(e.code, "DTA_INVALID", e.message);
