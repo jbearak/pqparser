@@ -845,7 +845,10 @@ const MAX_CHUNKS: usize = 1_000_000;
 /// counts rows in usize and isize, 32 bits in wasm32: a row group of 2^31
 /// rows read none, and one of 3 * (2^31 - 1) read nulls for its last
 /// rows), and the column chunks share no bytes (each would be decoded again
-/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks.
+/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks,
+/// and every chunk is in this file: one whose `file_path` names another
+/// file (as a dataset's `_metadata` file does) would read this file's bytes
+/// at that file's offsets.
 fn check_layout(meta: &ParquetMetaData) -> Result<(), Fail> {
     let chunks = meta.row_groups().iter().map(|g| g.columns().len()).fold(0usize, usize::saturating_add);
     if chunks > MAX_CHUNKS {
@@ -868,6 +871,14 @@ fn check_layout(meta: &ParquetMetaData) -> Result<(), Fail> {
     let mut ranges = Vec::new();
     for (g, rg) in meta.row_groups().iter().enumerate() {
         for (c, chunk) in rg.columns().iter().enumerate() {
+            if let Some(path) = chunk.file_path().filter(|p| !p.is_empty()) {
+                return Err(format!(
+                    "row group {}'s column chunk {} is in another file, {path:?}, which this reader does not open",
+                    g + 1,
+                    c + 1
+                )
+                .into());
+            }
             let (start, end) =
                 chunk_range(chunk).ok_or_else(|| format!("row group {}'s column chunk {} has a negative offset or size", g + 1, c + 1))?;
             if end > start {

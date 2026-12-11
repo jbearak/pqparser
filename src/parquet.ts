@@ -753,6 +753,9 @@ export class ParquetReader implements TableReader {
   private gather(idx: number[], ranges: [number, number][]): TableColumn[] {
     const count = ranges.reduce((n, r) => n + r[1], 0);
     const core = this.open;
+    // No columns: nothing to read (arrow-rs, asked for none, still walks the
+    // row groups, and failed to skip to a row past 2^32).
+    if (!idx.length) return [];
     const distinct = [...new Set(idx)].sort((a, b) => a - b);
     const vars = distinct.map((k) => this.variables[k]);
     for (const v of vars) {
@@ -760,13 +763,23 @@ export class ParquetReader implements TableReader {
     }
     // Codecs the module does not read are named before any read.
     const groups = this.groups;
-    const unread = this.info.compression.some((c) => !CODECS.has(c));
-    for (const [j, k] of unread ? distinct.entries() : []) {
-      for (let g = 0; g < groups.length && count > 0; g++) {
+    if (this.info.compression.some((c) => !CODECS.has(c))) {
+      // The row groups the ranges reach, in one pass over both (each in row
+      // order): one pass for each group and range in turn took time of their
+      // product.
+      const reached: number[] = [];
+      const read = ranges.filter(([, n]) => n > 0);
+      for (let g = 0, i = 0; g < groups.length && i < read.length; g++) {
         const { firstRow, rows } = groups[g];
-        const codec = vars[j].chunks[g]?.codec;
-        if (codec && !CODECS.has(codec) && ranges.some(([start, n]) => n > 0 && firstRow < start + n && firstRow + rows > start)) {
-          throw dtaError("DTA_INVALID", `column ${JSON.stringify(this.variables[k].name)}: ${codec} compression is not supported by pqparser`, undefined, TypeError);
+        while (i < read.length && read[i][0] + read[i][1] <= firstRow) i++;
+        if (i < read.length && read[i][0] < firstRow + rows) reached.push(g);
+      }
+      for (const [j, k] of distinct.entries()) {
+        for (const g of reached) {
+          const codec = vars[j].chunks[g]?.codec;
+          if (codec && !CODECS.has(codec)) {
+            throw dtaError("DTA_INVALID", `column ${JSON.stringify(this.variables[k].name)}: ${codec} compression is not supported by pqparser`, undefined, TypeError);
+          }
         }
       }
     }

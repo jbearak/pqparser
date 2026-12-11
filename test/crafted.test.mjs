@@ -660,3 +660,48 @@ test("a repeated INT96 field does not stop a read of another INT96 column", () =
   assert.deepEqual([...mine.values], [100n]);
   assert.deepEqual([...mine.values], [...old.openParquet(b).readColumns(["stamp"])[0].values]);
 });
+
+test("a column chunk whose bytes are in another file is refused, not read from this one", () => {
+  // `file_path` names the file a chunk is in (a dataset's `_metadata` file
+  // has it): read here, its offsets would give this file's bytes.
+  const eleven = Buffer.from([11, 0, 0, 0]);
+  assert.deepEqual(pq.openParquet(parquet({ rows: 1, body: eleven, filePath: "" })).readRows(0, 1), [[11]]);
+  const e = thrown(() => pq.openParquet(parquet({ rows: 1, body: eleven, filePath: "part.parquet" })));
+  // 1.1.0's code for such a chunk.
+  assert.equal(e.code, "DTA_CORRUPT", e.message);
+  assert.match(e.message, /another file, "part\.parquet"/);
+});
+
+test("rows read with no columns, past 2^32 rows, are empty rows", () => {
+  // Four row groups of 2^30 rows, each a page of nulls: asked for no
+  // columns, arrow-rs failed to skip to the last group's rows (it counted
+  // the groups' rows in 32 bits).
+  const n = 2 ** 30;
+  const b = parquet({ rows: n, groups: 4, schema: [{ name: "x", type: INT32, rep: 1 }], body: levels([[n, 0]]) });
+  const rows = [n - 1, 2 * n - 1, 3 * n - 1, 4 * n - 1];
+  assert.deepEqual(pq.openParquet(b).readRowsAt(rows, []), [[], [], [], []]);
+  assert.deepEqual(pq.openParquet(b).readColumns([], { start: 4 * n - 2, count: 2 }), []);
+  assert.equal(pq.openParquet(b).readRowsAt(rows, [0]).length, 4);
+});
+
+test("a codec the reader lacks is named only for the row groups a read reaches, and found quickly", () => {
+  const LZO = 3;
+  const two = Buffer.from([7, 0, 0, 0, 7, 0, 0, 0]);
+  // Three row groups of two rows; the middle one LZO.
+  const b = parquet({ rows: 2, groups: 3, body: two, codecOf: (k) => (k === 1 ? LZO : 0) });
+  const r = pq.openParquet(b);
+  assert.deepEqual(r.readRowsAt([5, 0, 1, 4], [0]), [[7], [7], [7], [7]]);
+  assert.deepEqual([...r.readColumns([0], { start: 4, count: 2 })[0].values], [7, 7]);
+  assert.deepEqual(r.readColumns([0], { start: 3, count: 0 })[0].values.length, 0);
+  for (const f of [() => r.readRowsAt([0, 3], [0]), () => r.readRows(1, 2, [0]), () => r.readColumns([0])]) {
+    const e = thrown(f);
+    assert.equal(e.code, "DTA_INVALID", e.message);
+    assert.match(e.message, /lzo compression is not supported/);
+  }
+  // Each of 200,000 LZO row groups against each of 10,000 rows took 5 seconds.
+  const many = pq.openParquet(parquet({ rows: 1, groups: 200_000, codec: LZO, body: Buffer.alloc(4) }));
+  const rows = Array.from({ length: 10_000 }, (_, i) => 180_000 + 2 * i);
+  const t = performance.now();
+  assert.equal(thrown(() => many.readRowsAt(rows, [0])).code, "DTA_INVALID");
+  assert.ok(performance.now() - t < 1000, `${performance.now() - t} ms`);
+});
