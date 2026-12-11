@@ -406,6 +406,8 @@ test("a row group of more rows than wasm32 counts is refused, not read wrong", (
   const four = pq.openParquet(parquet({ rows: g, groups: 4, values: g - 1, schema: x, body: levels([[g - 1, 0]]), after: seven }));
   assert.equal(four.info.nobs, 2 ** 32);
   assert.deepEqual(four.readRowsAt([g - 1, 2 ** 32 - 1]).map((row) => row[0]), [7, 7]);
+  // As rows of no columns: more than an array holds, a coded error.
+  assert.equal(thrown(() => four.readRows(0, 2 ** 32, [])).code, "DTA_TOO_LARGE");
 });
 
 test("a footer of more columns than the chunk cap, and no row groups, is refused, not opened until Node runs out of heap", () => {
