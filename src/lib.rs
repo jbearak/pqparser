@@ -292,19 +292,32 @@ impl ChunkReader for Host {
     }
 }
 
-/// Where arrow-rs is in a column chunk that it reads by walking its page
-/// headers (no offset index; a leaf that does not repeat): the last header
-/// checked, its body, the next header, whether a data page has been read,
-/// the values of the data pages read, and its row group's rows.
+/// A column chunk that arrow-rs reads by walking its page headers (no
+/// offset index; a leaf that does not repeat): its bytes, its row group's
+/// rows, and where the reader of a read is in it.
 struct Walk {
     start: u64,
     end: u64,
+    rows: u64,
+    at: Cursor,
+}
+
+/// Where a reader is in a chunk: the last header checked, its body, the
+/// next header, whether a data page has been read, and the values of the
+/// data pages read.
+#[derive(Clone, Copy)]
+struct Cursor {
     last: u64,
     body: u64,
     next: u64,
     data: bool,
     values: u64,
-    rows: u64,
+}
+
+impl Cursor {
+    fn new(start: u64) -> Cursor {
+        Cursor { last: u64::MAX, body: u64::MAX, next: start, data: false, values: 0 }
+    }
 }
 
 thread_local! {
@@ -314,6 +327,29 @@ thread_local! {
     /// but not in one that skips it, so two reads gave different values for
     /// a row. Each header is checked as arrow-rs opens it.
     static WALKED: RefCell<Vec<Walk>> = const { RefCell::new(Vec::new()) };
+    /// Whether the INT96 check's reader (see `check_int96`) is reading, and
+    /// where it is in the chunks it walks, by their place in `WALKED`: it
+    /// and the read's reader go on from call to call of a read, each from
+    /// where it was, and one's place taken for the other's had a valid file
+    /// refused ("a page header ... where none begins").
+    static SECONDS_READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SECONDS_WALKED: RefCell<std::collections::HashMap<usize, Cursor>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// The INT96 check's reader reading, until dropped.
+struct SecondsReading;
+
+impl SecondsReading {
+    fn start() -> SecondsReading {
+        SECONDS_READING.with(|s| s.set(true));
+        SecondsReading
+    }
+}
+
+impl Drop for SecondsReading {
+    fn drop(&mut self) {
+        SECONDS_READING.with(|s| s.set(false));
+    }
 }
 
 /// The chunks of `meta` that `WALKED` follows: those of leaves that do not
@@ -333,7 +369,7 @@ fn walked_chunks(meta: &ParquetMetaData) -> Vec<Walk> {
                 continue;
             }
             let rows = rg.num_rows().max(0) as u64;
-            chunks.push(Walk { start, end, last: u64::MAX, body: u64::MAX, next: start, data: false, values: 0, rows });
+            chunks.push(Walk { start, end, rows, at: Cursor::new(start) });
         }
     }
     chunks.sort_unstable_by_key(|w| w.start);
@@ -355,40 +391,54 @@ fn check_walked(len: u64, at: u64) -> parquet::errors::Result<()> {
             Err(0) => return Ok(()),
             Err(k) => k - 1,
         };
-        let c = &mut w[k];
-        if at >= c.end || (at != c.start && at != c.next && (at == c.last || at == c.body)) {
+        let chunk = &mut w[k];
+        let (start, end, rows) = (chunk.start, chunk.end, chunk.rows);
+        if at >= end {
             return Ok(());
         }
-        if at == c.start {
-            (c.data, c.values) = (false, 0);
-        } else if at != c.next {
-            return Err(general(format!("arrow-rs read a page header at byte {at}, where none begins")));
-        }
-        let fail = |why: &str| Err(general(format!("the page at byte {at}: {why}")));
-        let most = (c.end - at).min(MAX_HEADER).min(len.saturating_sub(at));
-        let Some(header) = header_at(len, at, most)? else {
-            return fail("its header is one this reader does not check");
-        };
-        let body = at + header.len as u64;
-        let Some(next) = u64::try_from(header.size).ok().and_then(|n| body.checked_add(n)).filter(|&n| n <= c.end) else {
-            return fail("its size runs past its column chunk");
-        };
-        match header.ty {
-            0 | 3 if header.rows.is_some_and(|r| Some(r) != header.values) => return fail("a V2 page whose rows are not its values"),
-            0 | 3 => {
-                c.values += header.values.map_or(0, |v| v.max(0) as u64);
-                if c.values > c.rows {
-                    return fail("its values take its column chunk past its row group's rows");
-                }
-                c.data = true;
-            }
-            2 if c.data => return fail("a dictionary page after a data page"),
-            2 => {}
-            _ => return fail("not a data or dictionary page"),
-        }
-        (c.last, c.body, c.next) = (at, body, next);
-        Ok(())
+        SECONDS_WALKED.with(|s| {
+            let mut s = s.borrow_mut();
+            let c = if SECONDS_READING.with(|r| r.get()) { s.entry(k).or_insert(Cursor::new(start)) } else { &mut chunk.at };
+            walk_to(c, len, at, start, end, rows)
+        })
     })
+}
+
+/// Check the header at `at` of a chunk of bytes `start` to `end` and
+/// `rows` rows, for a reader at `c` in it (see `check_walked`).
+fn walk_to(c: &mut Cursor, len: u64, at: u64, start: u64, end: u64, rows: u64) -> parquet::errors::Result<()> {
+    if at != start && at != c.next && (at == c.last || at == c.body) {
+        return Ok(());
+    }
+    if at == start {
+        (c.data, c.values) = (false, 0);
+    } else if at != c.next {
+        return Err(general(format!("arrow-rs read a page header at byte {at}, where none begins")));
+    }
+    let fail = |why: &str| Err(general(format!("the page at byte {at}: {why}")));
+    let most = (end - at).min(MAX_HEADER).min(len.saturating_sub(at));
+    let Some(header) = header_at(len, at, most)? else {
+        return fail("its header is one this reader does not check");
+    };
+    let body = at + header.len as u64;
+    let Some(next) = u64::try_from(header.size).ok().and_then(|n| body.checked_add(n)).filter(|&n| n <= end) else {
+        return fail("its size runs past its column chunk");
+    };
+    match header.ty {
+        0 | 3 if header.rows.is_some_and(|r| Some(r) != header.values) => return fail("a V2 page whose rows are not its values"),
+        0 | 3 => {
+            c.values += header.values.map_or(0, |v| v.max(0) as u64);
+            if c.values > rows {
+                return fail("its values take its column chunk past its row group's rows");
+            }
+            c.data = true;
+        }
+        2 if c.data => return fail("a dictionary page after a data page"),
+        2 => {}
+        _ => return fail("not a data or dictionary page"),
+    }
+    (c.last, c.body, c.next) = (at, body, next);
+    Ok(())
 }
 
 /// The page header at `at`, of at most `most` bytes, as `page_header`
@@ -775,6 +825,7 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
         Ok(Loaded { meta, footer, ignored }) => {
             INDEXED.with(|x| *x.borrow_mut() = indexed_pages(&meta));
             WALKED.with(|x| *x.borrow_mut() = walked_chunks(&meta));
+            SECONDS_WALKED.with(|x| x.borrow_mut().clear());
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
                     file,
@@ -2708,6 +2759,7 @@ fn check_int96(
     let seconds = state.seconds.clone().expect("set above");
     let meta = state.meta.clone();
     let columns: Vec<usize> = int96.iter().map(|&k| fields[k]).collect();
+    let _reading = SecondsReading::start();
     stream_rows(&mut state.seconds_stream, state.file, seconds, &meta, plan, &columns, &[], ranges, at, |batch, at| {
         for (j, &k) in int96.iter().enumerate() {
             let s = batch.column(j).as_primitive::<TimestampSecondType>();
