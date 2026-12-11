@@ -17,6 +17,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{Array, ArrowPrimitiveType};
+use arrow_buffer::i256;
 use arrow_schema::{DataType, TimeUnit as ArrowUnit};
 use base64::Engine as _;
 use bytes::Bytes;
@@ -2015,6 +2016,52 @@ fn pow10(scale: i8) -> f64 {
     10f64.powi(scale as i32)
 }
 
+/// Whether `v` has more than 15 significant digits (its trailing zeros
+/// not counted): more than a double holds exactly.
+fn too_precise(v: i256) -> bool {
+    match v.to_i128() {
+        Some(v) => {
+            let mut m = v.unsigned_abs();
+            while m != 0 && m % 10 == 0 {
+                m /= 10;
+            }
+            m >= 1_000_000_000_000_000
+        }
+        None => v.to_string().trim_start_matches('-').trim_end_matches('0').len() > 15,
+    }
+}
+
+/// Decimals of at most 15 digits as numbers. One with more digits than
+/// its column declares, which a double may not hold, is an error, as in
+/// 1.1.0: it read as a rounded number, and one beyond 128 bits wrapped
+/// around (2^128 + 5 read as 5).
+fn decimal_numbers<T: DecimalType>(
+    a: &dyn Array,
+    values: &mut Vec<f64>,
+    codes: &mut Vec<u8>,
+    col: &Column,
+    scale: i8,
+    wide: impl Fn(T::Native) -> i256,
+) -> Result<(), Fail> {
+    let at = values.len();
+    let d = a.as_primitive::<T>();
+    if let Some(i) = (0..d.len()).find(|&i| d.is_valid(i) && too_precise(wide(d.value(i)))) {
+        return Err(Fail(-2.0, format!(
+            "column \"{}\": the value {} in row {} has more than 15 significant digits, which a double cannot hold exactly; read the column as text to keep every digit",
+            col.name,
+            d.value_as_string(i),
+            file_row(col.ranges, col.at + i) + 1
+        )));
+    }
+    numbers::<T>(a, values, codes, |v| {
+        let v = wide(v);
+        // Beyond 128 bits (at most 15 digits, then zeros): through text, rounded once.
+        v.to_i128().map_or_else(|| v.to_string().parse::<f64>().unwrap_or(f64::NAN), |v| v as f64) / pow10(scale)
+    });
+    debug_assert_eq!(values.len(), at + d.len());
+    Ok(())
+}
+
 fn add_numbers(a: &dyn Array, values: &mut Vec<f64>, codes: &mut Vec<u8>, col: &Column) -> Result<(), Fail> {
     match a.data_type() {
         DataType::Float64 => {
@@ -2052,11 +2099,11 @@ fn add_numbers(a: &dyn Array, values: &mut Vec<f64>, codes: &mut Vec<u8>, col: &
         DataType::UInt32 => numbers::<UInt32Type>(a, values, codes, f64::from),
         DataType::Date32 => numbers::<Date32Type>(a, values, codes, f64::from),
         DataType::Time32(_) => numbers::<Time32MillisecondType>(a, values, codes, f64::from),
-        DataType::Decimal32(_, s) => numbers::<Decimal32Type>(a, values, codes, |v| v as f64 / pow10(*s)),
-        DataType::Decimal64(_, s) => numbers::<Decimal64Type>(a, values, codes, |v| v as f64 / pow10(*s)),
-        DataType::Decimal128(_, s) => numbers::<Decimal128Type>(a, values, codes, |v| v as f64 / pow10(*s)),
+        DataType::Decimal32(_, s) => decimal_numbers::<Decimal32Type>(a, values, codes, col, *s, |v| i256::from_i128(v.into()))?,
+        DataType::Decimal64(_, s) => decimal_numbers::<Decimal64Type>(a, values, codes, col, *s, |v| i256::from_i128(v.into()))?,
+        DataType::Decimal128(_, s) => decimal_numbers::<Decimal128Type>(a, values, codes, col, *s, i256::from_i128)?,
         // Up to 15 digits in more than 16 bytes, which arrow-rs reads as 256 bits.
-        DataType::Decimal256(_, s) => numbers::<Decimal256Type>(a, values, codes, |v| v.as_i128() as f64 / pow10(*s)),
+        DataType::Decimal256(_, s) => decimal_numbers::<Decimal256Type>(a, values, codes, col, *s, |v| v)?,
         DataType::Int64 => safe_numbers::<Int64Type>(a, values, codes, col, i128::from)?,
         DataType::UInt64 => safe_numbers::<UInt64Type>(a, values, codes, col, i128::from)?,
         DataType::Time64(ArrowUnit::Microsecond) => safe_numbers::<Time64MicrosecondType>(a, values, codes, col, i128::from)?,

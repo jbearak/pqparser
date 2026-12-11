@@ -84,7 +84,8 @@ export const BROTLI = 4;
 /**
  * A Parquet file: one row group of `rows` rows, each column chunk one page
  * (`body` after a page header), each a copy of the same. Options:
- * - `schema`: the leaves, as { name, type, rep (0 required, 1 optional), ct (converted type), uuid };
+ * - `schema`: the leaves, as { name, type, len (a fixed length), rep (0 required, 1 optional),
+ *   ct (converted type), scale, precision, uuid };
  *   default one REQUIRED INT32 `x`;
  * - `type`: every chunk's physical type; `codec`, or `codecOf(k)` the `k`th chunk's;
  * - `dictionary`: the page is a dictionary page of `values` values;
@@ -130,10 +131,13 @@ export function parquet(o) {
     .list(2, 12, [{ name: "schema", n: leaves.length }, ...leaves], (t, e) =>
       t.inner((t) => {
         if (e.type !== undefined) t.i32(1, e.type);
+        if (e.len !== undefined) t.i32(2, e.len);
         if (e.rep !== undefined) t.i32(3, e.rep);
         t.binary(4, e.name);
         if (e.n !== undefined) t.i32(5, e.n);
         if (e.ct !== undefined) t.i32(6, e.ct);
+        if (e.scale !== undefined) t.i32(7, e.scale);
+        if (e.precision !== undefined) t.i32(8, e.precision);
         if (e.uuid) t.struct(10, (t) => t.struct(14, () => {}));
       }),
     )

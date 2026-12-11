@@ -392,6 +392,47 @@ test("a footer of more columns than the chunk cap, and no row groups, is refused
   assert.equal(pq.openParquet(footer(3)).variables.length, 3);
 });
 
+test("a DECIMAL of more digits than a double holds is refused, as in 1.1.0, not rounded or wrapped around", () => {
+  // DECIMAL(10, s), read as numbers. 2^128 + 5 in 32 bytes read as 5, and
+  // 2^53 + 1 as 2^53.
+  const fixed = (v, n) => {
+    const b = Buffer.alloc(n);
+    for (let i = n - 1, x = BigInt.asUintN(8 * n, v); i >= 0; i--, x >>= 8n) b[i] = Number(x & 255n);
+    return b;
+  };
+  const cases = [
+    [2n ** 128n + 5n, 0, 32, "340282366920938463463374607431768211461"],
+    [2n ** 53n + 1n, 0, 8, "9007199254740993"],
+    [-(10n ** 15n) - 1n, 2, 16, "-10000000000000.01"],
+    [10n ** 15n + 1n, 0, 8, "1000000000000001"],
+    [10n ** 15n - 1n, 0, 16, null],
+    [-(10n ** 30n), 2, 32, null],
+    [123456789012345n * 10n ** 20n, 0, 16, null],
+  ];
+  for (const [v, scale, n, refused] of cases) {
+    // INT64 (little-endian) for 8 bytes, else FIXED_LEN_BYTE_ARRAY.
+    const leaf = n === 8 ? { type: 2 } : { type: 7, len: n };
+    const body = n === 8 ? fixed(v, 8).reverse() : fixed(v, n);
+    const b = parquet({ rows: 1, schema: [{ name: "d", rep: 0, ct: 5, scale, precision: 10, ...leaf }], type: leaf.type, body, values: 1 });
+    const read = (m) => {
+      try {
+        return m.openParquet(b).readColumns([0])[0].values[0];
+      } catch (e) {
+        return e;
+      }
+    };
+    const [ours, theirs] = [read(pq), read(old)];
+    if (refused) {
+      assert.equal(ours.code, "DTA_INVALID", `${v}: ${ours}`);
+      assert.match(ours.message, new RegExp(`the value ${refused} in row 1 has more than 15 significant digits`));
+      assert.equal(theirs.code, "DTA_INVALID");
+    } else {
+      assert.equal(ours, Number(v) / 10 ** scale, `${v}`);
+      assert.equal(ours, theirs, `${v}`);
+    }
+  }
+});
+
 test("a negative row count is refused", () => {
   assert.equal(thrown(() => pq.openParquet(parquet({ rows: -5, body: Buffer.alloc(4) }))).code, "DTA_CORRUPT");
 });
