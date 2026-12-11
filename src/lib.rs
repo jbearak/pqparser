@@ -22,7 +22,8 @@ use arrow_schema::{DataType, TimeUnit as ArrowUnit};
 use base64::Engine as _;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy, RowSelector,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy,
+    RowSelector,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::basic::{Compression, LogicalType, TimeUnit};
@@ -670,6 +671,25 @@ struct State {
     seconds: Option<ArrowReaderMetadata>,
     outs: Vec<Out>,
     directory: Vec<u32>,
+    /// The rows of the read in progress ([start, count], ascending and
+    /// apart), which JavaScript asks for in calls of a few at a time (see
+    /// `pq_plan`), and arrow-rs's reader of them, kept from call to call.
+    plan: Vec<(u64, u64)>,
+    stream: Option<Stream>,
+}
+
+/// A reader of a plan's rows from row `done` of them on (`None`: of one
+/// call's rows, which no call goes on from), for the top-level
+/// `fields` read as `modes`, and the rows of a batch it gave that a call
+/// did not take. A reader made for each call decoded a page again in every
+/// call that reached it: a page of 2 million rows was fetched and decoded
+/// 8 times, one of 4 million 16.
+struct Stream {
+    fields: Vec<usize>,
+    modes: Vec<u8>,
+    done: Option<u64>,
+    reader: ParquetRecordBatchReader,
+    pending: Option<arrow_array::RecordBatch>,
 }
 
 thread_local! {
@@ -762,6 +782,8 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
                     seconds: None,
                     outs: Vec::new(),
                     directory: Vec::new(),
+                    plan: Vec::new(),
+                    stream: None,
                 })
             });
             0.0
@@ -2438,10 +2460,45 @@ fn batch_rows(meta: &ParquetMetaData, fields: &[usize], groups: &[usize]) -> u64
     (BATCH_BYTES / per_row.max(1)).clamp(1, BATCH)
 }
 
+/// `ranges` with those that meet joined.
+fn joined(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, count) in ranges {
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 == start => last.1 += count,
+            _ => out.push((start, count)),
+        }
+    }
+    out
+}
+
+/// Whether the rows of `ranges` are the first of `rest`'s.
+fn begins(rest: &[(u64, u64)], ranges: &[(u64, u64)]) -> bool {
+    let (rest, ranges) = (joined(rest), joined(ranges));
+    rest.len() >= ranges.len()
+        && ranges.iter().zip(&rest).enumerate().all(|(i, (r, p))| r.0 == p.0 && (r.1 == p.1 || (i + 1 == ranges.len() && r.1 < p.1)))
+}
+
+/// The plan's rows from row `at` of them on.
+fn plan_from(plan: &[(u64, u64)], mut at: u64) -> Vec<(u64, u64)> {
+    let mut rest = Vec::new();
+    for &(start, count) in plan {
+        if at >= count {
+            at -= count;
+        } else {
+            rest.push((start + at, count - at));
+            at = 0;
+        }
+    }
+    rest
+}
+
 /// Read the rows of `ranges` ([start, count], ascending and apart) of the
 /// top-level `fields`, each as `modes` says, in one pass, so that a page is
-/// decompressed once however many of its rows are asked for.
-fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]) -> Result<Vec<Out>, Fail> {
+/// decompressed once however many of its rows are asked for. `ranges` are
+/// the plan's rows from row `at` of them on, and arrow-rs's reader of the
+/// plan goes on from the last call's when that call ended at `at`.
+fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)], at: u64) -> Result<Vec<Out>, Fail> {
     let count: u64 = ranges.iter().map(|r| r.1).sum();
     if state.arrow.is_none() {
         state.arrow = Some(arrow_meta(state)?);
@@ -2458,9 +2515,22 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
             _ => Out::Text { bytes: Vec::new(), ends: Vec::new(), missing: Vec::new(), utf16: None, codes: None },
         })
         .collect();
-    let (groups, select) = selection(&meta, ranges);
-    if !groups.is_empty() && count > 0 {
-        let batch = batch_rows(&meta, fields, &groups).min(count);
+    if selection(&meta, ranges).0.is_empty() || count == 0 {
+        return Ok(outs);
+    }
+    let resume = state.stream.as_ref().is_some_and(|s| s.done == Some(at) && s.fields == fields && s.modes == modes);
+    if !resume {
+        state.stream = None;
+        // The plan from `at` on, when it begins with `ranges` (as each call
+        // of a read's does); else `ranges` alone, in a reader no call goes on from.
+        let mut rest = plan_from(&state.plan, at);
+        let planned = begins(&rest, ranges);
+        if !planned {
+            rest = ranges.to_vec();
+        }
+        let (groups, select) = selection(&meta, &rest);
+        let total: u64 = rest.iter().map(|r| r.1).sum();
+        let batch = batch_rows(&meta, fields, &groups).min(total);
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(state.file, arrow)
             .with_projection(ProjectionMask::roots(schema, fields.iter().copied()))
             .with_row_groups(groups)
@@ -2470,33 +2540,49 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
             .with_row_selection_policy(RowSelectionPolicy::Selectors)
             .build()
             .map_err(|e| e.to_string())?;
-        let mut at = 0;
-        let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
-        let scales: Vec<Option<i8>> = fields.iter().map(|&f| byte_decimal_scale(&meta, f)).collect();
-        for batch in reader {
-            let batch = batch.map_err(|e| e.to_string())?;
-            let before = text(&outs);
-            for (k, out) in outs.iter_mut().enumerate() {
-                let col = Column { name: names[k], ranges, at };
-                let decimals = scales[k].map(|s| byte_decimals(batch.column(k).as_ref(), s, &col)).transpose()?;
-                let a = decimals.as_ref().map_or(batch.column(k).as_ref(), |d| d as &dyn Array);
-                match out {
-                    Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
-                    Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,
-                    Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
-                }
-            }
-            Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
-            at += batch.num_rows();
-        }
-        if at as u64 != count {
-            return Err(Fail(
-                -1.0,
-                format!("the file holds {at} of the {count} rows asked for: its pages hold fewer values than its footer says"),
-            ));
-        }
-        check_int96(state, fields, &names, &outs, ranges, count)?;
+        let done = planned.then_some(at);
+        state.stream = Some(Stream { fields: fields.to_vec(), modes: modes.to_vec(), done, reader, pending: None });
     }
+    let stream = state.stream.as_mut().expect("set above");
+    let mut got = 0usize;
+    let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
+    let scales: Vec<Option<i8>> = fields.iter().map(|&f| byte_decimal_scale(&meta, f)).collect();
+    while (got as u64) < count {
+        let batch = match stream.pending.take() {
+            Some(b) => b,
+            None => match stream.reader.next() {
+                Some(b) => b.map_err(|e| e.to_string())?,
+                None => break,
+            },
+        };
+        // The rows past this call's go to the next call.
+        let need = (count as usize - got).min(batch.num_rows());
+        if need < batch.num_rows() {
+            stream.pending = Some(batch.slice(need, batch.num_rows() - need));
+        }
+        let batch = batch.slice(0, need);
+        let before = text(&outs);
+        for (k, out) in outs.iter_mut().enumerate() {
+            let col = Column { name: names[k], ranges, at: got };
+            let decimals = scales[k].map(|s| byte_decimals(batch.column(k).as_ref(), s, &col)).transpose()?;
+            let a = decimals.as_ref().map_or(batch.column(k).as_ref(), |d| d as &dyn Array);
+            match out {
+                Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
+                Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,
+                Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
+            }
+        }
+        Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
+        got += need;
+    }
+    stream.done = stream.done.map(|d| d + got as u64);
+    if got as u64 != count {
+        return Err(Fail(
+            -1.0,
+            format!("the file holds {got} of the {count} rows asked for: its pages hold fewer values than its footer says"),
+        ));
+    }
+    check_int96(state, fields, &names, &outs, ranges, count)?;
     Ok(outs)
 }
 
@@ -2582,7 +2668,7 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
 /// # Safety
 /// `fields` and `modes` hold `n` values each, `ranges` `2 * r` little-endian f64s.
 #[no_mangle]
-pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize, ranges: *const u8, r: usize) -> f64 {
+pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize, ranges: *const u8, r: usize, at: f64) -> f64 {
     let fields: Vec<usize> = std::slice::from_raw_parts(fields, n).iter().map(|&f| f as usize).collect();
     let modes = std::slice::from_raw_parts(modes, n).to_vec();
     // Little-endian f64s, read bytewise: the buffer need not be aligned.
@@ -2593,16 +2679,20 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
         state.outs.clear();
         state.directory.clear();
         let meter = Meter::start(values);
-        let mut outs = match read(state, &fields, &modes, &ranges) {
+        let at = at as u64;
+        let mut outs = match read(state, &fields, &modes, &ranges, at) {
             // Text that is not UTF-8: from now on, text is read as bytes and
             // each value that is not UTF-8 mended.
             Err(Fail(_, e)) if !state.lossy && e.contains("non UTF-8") => {
                 state.lossy = true;
                 state.arrow = None;
-                read(state, &fields, &modes, &ranges)?
+                state.stream = None;
+                read(state, &fields, &modes, &ranges, at)
             }
-            r => r?,
-        };
+            r => r,
+        }
+        // A reader that failed is not gone on from.
+        .inspect_err(|_| state.stream = None)?;
         drop(meter);
         // The directory: per column, its kind and five (pointer, length)
         // pairs; lengths count elements.
@@ -2643,6 +2733,25 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
             state.directory.extend_from_slice(&d);
         }
         state.outs = outs;
+        Ok(0.0)
+    })
+}
+
+/// The rows of the read to come, `r` ranges at `ranges` as `pq_read` takes
+/// them, which its calls then ask for in order (`at` each call's first row
+/// of them); `r` = 0 when the read is done. Either way, the reader the last
+/// read kept is dropped.
+///
+/// # Safety
+/// `ranges` holds `2 * r` little-endian f64s.
+#[no_mangle]
+pub unsafe extern "C" fn pq_plan(ranges: *const u8, r: usize) -> f64 {
+    let f = |b: &[u8]| f64::from_le_bytes(b.try_into().expect("8 bytes")) as u64;
+    let plan: Vec<(u64, u64)> =
+        if r == 0 { Vec::new() } else { std::slice::from_raw_parts(ranges, 16 * r).chunks(16).map(|p| (f(&p[..8]), f(&p[8..]))).collect() };
+    with_state(|state| {
+        state.stream = None;
+        state.plan = plan;
         Ok(0.0)
     })
 }

@@ -819,16 +819,25 @@ export class ParquetReader implements TableReader {
       }
       return -1;
     };
-    for (const { at, n, ranges: part } of this.calls(ranges)) {
-      core.with([new Uint8Array(fields.buffer), modes, new Uint8Array(Float64Array.from(part).buffer)], ([f, m, r]) => {
-        try {
-          core.call((x) => x.pq_read(f, m, distinct.length, r, part.length / 2));
-          const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory(), true), 11 * distinct.length).slice();
-          vars.forEach((v, j) => place(core, out[j], dir.subarray(11 * j, 11 * j + 11), at, n, v, levels[j], rowOf));
-        } finally {
-          core.readEnd();
-        }
-      });
+    // The module is told every row first, so that its reader goes on from
+    // call to call: one per call decoded a page again in each that reached
+    // it. Not more ranges than one call may have, which its memory holds.
+    const plan = ranges.length <= STEP ? ranges.flat() : [];
+    core.with([new Uint8Array(Float64Array.from(plan).buffer)], ([p]) => core.call((x) => x.pq_plan(p, plan.length / 2)));
+    try {
+      for (const { at, n, ranges: part } of this.calls(ranges)) {
+        core.with([new Uint8Array(fields.buffer), modes, new Uint8Array(Float64Array.from(part).buffer)], ([f, m, r]) => {
+          try {
+            core.call((x) => x.pq_read(f, m, distinct.length, r, part.length / 2, at));
+            const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory(), true), 11 * distinct.length).slice();
+            vars.forEach((v, j) => place(core, out[j], dir.subarray(11 * j, 11 * j + 11), at, n, v, levels[j], rowOf));
+          } finally {
+            core.readEnd();
+          }
+        });
+      }
+    } finally {
+      core.planEnd();
     }
     // Each position asked for gets its column; a variable asked for again gets a copy.
     const given = new Set<number>();

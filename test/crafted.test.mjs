@@ -314,6 +314,44 @@ test("column chunks that share bytes are refused", () => {
   }
 });
 
+test("a whole read of one large page fetches and decodes it once, not once per call", () => {
+  // One page of 2^20 INT32 rows (4 MB), read in calls of 2^18 rows: each
+  // call's reader fetched and decoded the page again, so its bytes were
+  // read 4 times (and a page of 2^22 rows 16 times: quadratic).
+  const n = 1 << 20;
+  const body = Buffer.from(Int32Array.from({ length: n }, (_, i) => i - 5).buffer);
+  const b = parquet({ rows: n, values: n, body });
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  read = 0;
+  const [c] = r.readColumns([0]);
+  assert.ok(read < 1.5 * b.length, `${read} bytes read of a file of ${b.length}`);
+  assert.deepEqual([c.values[0], c.values[n >> 1], c.values[n - 1]], [-5, (n >> 1) - 5, n - 6]);
+  // Windows, rows asked for apart, and the whole again agree with it.
+  assert.deepEqual([...r.readColumns([0], { start: 300000, count: 500000 })[0].values], [...c.values.subarray(300000, 800000)]);
+  const rows = [5, 262143, 262144, 262145, 600000, 600001, n - 1];
+  assert.deepEqual(r.readRowsAt(rows).map((row) => row[0]), rows.map((i) => c.values[i]));
+  assert.deepEqual([...r.readColumns([0])[0].values], [...c.values]);
+});
+
+test("text found not to be UTF-8 in a later call of a read is mended there, the rows before kept", () => {
+  // One page of 2^18 + 3 values, the last not UTF-8: the read goes on from
+  // the call that found it with text read as bytes.
+  const n = (1 << 18) + 3;
+  const value = (v) => Buffer.concat([Buffer.from(Uint32Array.of(v.length).buffer), v]);
+  const a = value(Buffer.from("a"));
+  const body = Buffer.concat([...Array.from({ length: n - 1 }, () => a), value(Buffer.from([0x62, 0xff]))]);
+  const b = parquet({ rows: n, values: n, schema: [{ name: "s", type: BYTE_ARRAY, rep: 0, ct: 0 }], type: BYTE_ARRAY, body });
+  const [c] = pq.openParquet(b).readColumns([0]);
+  assert.equal(c.values.length, n);
+  assert.ok(c.values.slice(0, n - 1).every((v) => v === "a"));
+  assert.equal(c.values[n - 1], "b\uFFFD");
+  assert.deepEqual(pq.openParquet(b).readRows(n - 2, 2), [["a"], ["b\uFFFD"]]);
+});
+
 test("a window over many small pages reads each byte of the file about once", () => {
   // Each page header was read through a buffer of its own, 64 KiB a page:
   // 12 GB for a window of 200,000 pages of a 4 MB file.

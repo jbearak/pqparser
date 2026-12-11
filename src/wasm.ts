@@ -14,7 +14,8 @@ interface Exports {
   pq_open(len: number): number;
   pq_meta(): number;
   pq_key_value(k: number): number;
-  pq_read(fields: number, modes: number, n: number, ranges: number, r: number): number;
+  pq_plan(ranges: number, r: number): number;
+  pq_read(fields: number, modes: number, n: number, ranges: number, r: number, at: number): number;
   pq_directory(): number;
   pq_read_end(): void;
   pq_refused(): number;
@@ -153,6 +154,11 @@ export class Core {
   /** Free what the last read kept, unless the instance stopped. */
   readEnd(): void {
     if (!this.stopped) this.x.pq_read_end();
+  }
+
+  /** Drop the reader a read's calls kept (see `pq_plan`), unless the instance stopped. */
+  planEnd(): void {
+    if (!this.stopped) this.x.pq_plan(0, 0);
   }
 
   get exports(): Exports {
