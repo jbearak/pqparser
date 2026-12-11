@@ -362,6 +362,40 @@ test("INT96 timestamps in one large page are fetched about twice in a whole read
   assert.match(e.message, new RegExp(`row ${n} is \\d+ seconds from 1970`));
 });
 
+test("INT96 timestamps in many pages of a row group larger than a call read in every call", () => {
+  // The read's reader and the INT96 check's go on from call to call, each
+  // through the chunk's pages; the place each had reached was kept as one,
+  // so the next call found the other's, and refused a valid file ("a page
+  // header ... where none begins"). A dictionary of 2000-01-01 (and, with
+  // `late`, 9999-12-31), then pages of 1,000 codes each, RLE: a run of
+  // 1,000 zeros (the last page's last code 1, with `late`).
+  const n = 300_000;
+  const per = 1000;
+  const page = (codes) => {
+    const body = Buffer.from(codes.b);
+    return [new Thrift().i32(1, 0).i32(2, body.length).i32(3, body.length).struct(5, (t) => t.i32(1, per).i32(2, 8).i32(3, 3).i32(4, 3)).end(), body];
+  };
+  const file = (late) => {
+    const days = [2451545, ...(late ? [5373484] : [])];
+    const dictionary = Buffer.alloc(12 * days.length);
+    days.forEach((d, i) => dictionary.writeUInt32LE(d, 12 * i + 8));
+    const pages = [];
+    for (let i = 0; i < n / per; i++) {
+      const last = late && i === n / per - 1;
+      pages.push(...page(last ? new Thrift().byte(1).varint((per - 1) << 1).byte(0).varint(1 << 1).byte(1) : new Thrift().byte(1).varint(per << 1).byte(0)));
+    }
+    return parquet({ rows: n, values: days.length, dictionary: true, schema: [{ name: "t", type: 3, rep: 0 }], type: 3, body: dictionary, after: Buffer.concat(pages) });
+  };
+  const b = file(false);
+  const [c] = pq.openParquet(b).readColumns([0]);
+  assert.equal(c.values.length, n);
+  assert.ok(c.values.every((v) => v === 946684800000000000n));
+  // 9999-12-31 in the last row, the second call's, is still found.
+  const e = thrown(() => pq.openParquet(file(true)).readColumns([0]));
+  assert.equal(e.code, "DTA_INVALID", e.message);
+  assert.match(e.message, new RegExp(`row ${n} is \\d+ seconds from 1970`));
+});
+
 test("text found not to be UTF-8 in a later call of a read is mended there, the rows before kept", () => {
   // One page of 2^18 + 3 values, the last not UTF-8: the read goes on from
   // the call that found it with text read as bytes.
