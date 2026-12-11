@@ -564,6 +564,8 @@ export class ParquetReader implements TableReader {
     if (nested !== "error") throw dtaError("DTA_INVALID", `nested must be "error" (pqparser does not skip nested columns), not ${JSON.stringify(nested)}`, undefined, TypeError);
     const cache = options.pageCacheBytes ?? 0;
     if (!Number.isFinite(cache) || cache < 0) throw dtaError("DTA_INVALID", `pageCacheBytes must be 0 or more, not ${cache}`, undefined, RangeError);
+    // A fractional length gave `read` fractional offsets.
+    if (!Number.isSafeInteger(length) || length < 0) throw dtaError("DTA_INVALID", `length must be a whole number of bytes, 0 or more, not ${length}`, undefined, RangeError);
     const core = new Core(read);
     core.call((x) => x.pq_open(length));
     core.call((x) => x.pq_meta());
@@ -718,6 +720,9 @@ export class ParquetReader implements TableReader {
   readRows(start: number, count: number, columns?: readonly (number | string)[]): TableCell[][] {
     const idx = columns ? columns.map((c) => this.index(c)) : this.all();
     this.rows(start, count);
+    // 2^32 rows or more, which an array does not hold: refused before any
+    // is read (a closed reader saying so first).
+    if (count >= 2 ** 32 && this.open) throw dtaError("DTA_TOO_LARGE", `${count} rows do not fit in memory here; read fewer at a time`);
     const cols = this.gather(idx, [[start, count]]);
     return Array.from({ length: count }, (_, i) => cols.map((c) => cellOf(c, i)));
   }
@@ -766,12 +771,13 @@ export class ParquetReader implements TableReader {
     if (count > 0 && this.info.compression.some((c) => !CODECS.has(c))) {
       // The row groups the ranges reach, in one pass over both (each in row
       // order): one pass for each group and range in turn took time of their
-      // product. With rows to read, no range is empty.
+      // product. With rows to read, no range is empty; an empty group,
+      // which no read decodes, is never reached.
       const reached: number[] = [];
       for (let g = 0, i = 0; g < groups.length && i < ranges.length; g++) {
         const { firstRow, rows } = groups[g];
         while (i < ranges.length && ranges[i][0] + ranges[i][1] <= firstRow) i++;
-        if (i < ranges.length && ranges[i][0] < firstRow + rows) reached.push(g);
+        if (rows > 0 && i < ranges.length && ranges[i][0] < firstRow + rows) reached.push(g);
       }
       for (const [j, k] of distinct.entries()) {
         for (const g of reached) {
@@ -816,16 +822,25 @@ export class ParquetReader implements TableReader {
       }
       return -1;
     };
-    for (const { at, n, ranges: part } of this.calls(ranges)) {
-      core.with([new Uint8Array(fields.buffer), modes, new Uint8Array(Float64Array.from(part).buffer)], ([f, m, r]) => {
-        try {
-          core.call((x) => x.pq_read(f, m, distinct.length, r, part.length / 2));
-          const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory(), true), 11 * distinct.length).slice();
-          vars.forEach((v, j) => place(core, out[j], dir.subarray(11 * j, 11 * j + 11), at, n, v, levels[j], rowOf));
-        } finally {
-          core.readEnd();
-        }
-      });
+    // The module is told every row first, so that its reader goes on from
+    // call to call: one per call decoded a page again in each that reached
+    // it. Not more ranges than one call may have, which its memory holds.
+    const plan = ranges.length <= STEP ? ranges.flat() : [];
+    core.with([new Uint8Array(Float64Array.from(plan).buffer)], ([p]) => core.call((x) => x.pq_plan(p, plan.length / 2)));
+    try {
+      for (const { at, n, ranges: part } of this.calls(ranges)) {
+        core.with([new Uint8Array(fields.buffer), modes, new Uint8Array(Float64Array.from(part).buffer)], ([f, m, r]) => {
+          try {
+            core.call((x) => x.pq_read(f, m, distinct.length, r, part.length / 2, at));
+            const dir = core.typed(Uint32Array, core.call((x) => x.pq_directory(), true), 11 * distinct.length).slice();
+            vars.forEach((v, j) => place(core, out[j], dir.subarray(11 * j, 11 * j + 11), at, n, v, levels[j], rowOf));
+          } finally {
+            core.readEnd();
+          }
+        });
+      }
+    } finally {
+      core.planEnd();
     }
     // Each position asked for gets its column; a variable asked for again gets a copy.
     const given = new Set<number>();

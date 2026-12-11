@@ -17,11 +17,13 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{Array, ArrowPrimitiveType};
+use arrow_buffer::i256;
 use arrow_schema::{DataType, TimeUnit as ArrowUnit};
 use base64::Engine as _;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy, RowSelector,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy,
+    RowSelector,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::basic::{Compression, LogicalType, TimeUnit};
@@ -669,6 +671,29 @@ struct State {
     seconds: Option<ArrowReaderMetadata>,
     outs: Vec<Out>,
     directory: Vec<u32>,
+    /// The rows of the read in progress ([start, count], ascending and
+    /// apart), which JavaScript asks for in calls of a few at a time (see
+    /// `pq_plan`), and arrow-rs's reader of them, kept from call to call.
+    plan: Vec<(u64, u64)>,
+    stream: Option<Stream>,
+    /// The same for the INT96 columns in seconds (see `check_int96`).
+    seconds_stream: Option<Stream>,
+}
+
+/// A reader of a plan's rows from row `done` of them on to row `end` of
+/// them (`done` `None`: of one call's rows, which no call goes on from),
+/// for the top-level
+/// `fields` read as `modes`, and the rows of a batch it gave that a call
+/// did not take. A reader made for each call decoded a page again in every
+/// call that reached it: a page of 2 million rows was fetched and decoded
+/// 8 times, one of 4 million 16.
+struct Stream {
+    fields: Vec<usize>,
+    modes: Vec<u8>,
+    done: Option<u64>,
+    end: u64,
+    reader: ParquetRecordBatchReader,
+    pending: Option<arrow_array::RecordBatch>,
 }
 
 thread_local! {
@@ -682,7 +707,8 @@ fn result(bytes: Vec<u8>) {
 }
 
 /// An error: its message, and -1 (the file is damaged), -2 (the column
-/// cannot be read so) or -3 (the file is larger than this reader reads).
+/// cannot be read so), -3 (the file is larger than this reader reads) or
+/// -4 (a value is beyond what the column, read so, holds: a RangeError).
 struct Fail(f64, String);
 
 impl From<String> for Fail {
@@ -760,6 +786,9 @@ pub extern "C" fn pq_open(len: f64) -> f64 {
                     seconds: None,
                     outs: Vec::new(),
                     directory: Vec::new(),
+                    plan: Vec::new(),
+                    stream: None,
+                    seconds_stream: None,
                 })
             });
             0.0
@@ -834,18 +863,20 @@ fn chunk_range(c: &parquet::file::metadata::ColumnChunkMetaData) -> Option<(i64,
     (start >= 0 && size >= 0).then(|| (start, start.saturating_add(size)))
 }
 
-/// The most column chunks a file may have. JavaScript keeps about 160
-/// bytes of objects for each one it opens (and twice that while it
-/// opens), past what the module's budget bounds: a footer of 4 million
-/// chunks took 1.9 GB of JavaScript heap, and a heap smaller than that
-/// ended Node, which no caller can catch.
+/// The most column chunks a file may have, and the most columns (leaf or
+/// top-level). JavaScript keeps about 160 bytes of objects for each chunk
+/// it opens (and twice that while it opens), and about 500 for each
+/// column, past what the module's budget bounds: a footer of 4 million
+/// chunks took 1.9 GB of JavaScript heap, and one of 3 million columns and
+/// no row groups (so no chunks) 1.5 GB; a heap smaller than that ended
+/// Node, which no caller can catch.
 const MAX_CHUNKS: usize = 1_000_000;
 
 /// An error unless each row group's rows are 0 to `i32::MAX` (arrow-rs
 /// counts rows in usize and isize, 32 bits in wasm32: a row group of 2^31
 /// rows read none, and one of 3 * (2^31 - 1) read nulls for its last
 /// rows), and the column chunks share no bytes (each would be decoded again
-/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks,
+/// for every chunk that holds it), and there are at most `MAX_CHUNKS` chunks and columns,
 /// and every chunk is in this file: one whose `file_path` names another
 /// file (as a dataset's `_metadata` file does) would read this file's bytes
 /// at that file's offsets.
@@ -853,6 +884,11 @@ fn check_layout(meta: &ParquetMetaData) -> Result<(), Fail> {
     let chunks = meta.row_groups().iter().map(|g| g.columns().len()).fold(0usize, usize::saturating_add);
     if chunks > MAX_CHUNKS {
         return Err(Fail(-3.0, format!("the file has {chunks} column chunks, more than the {MAX_CHUNKS} this reader opens")));
+    }
+    let schema = meta.file_metadata().schema_descr();
+    let columns = schema.num_columns().max(schema.root_schema().get_fields().len());
+    if columns > MAX_CHUNKS {
+        return Err(Fail(-3.0, format!("the file has {columns} columns, more than the {MAX_CHUNKS} this reader opens")));
     }
     let mut total = 0i64;
     for (g, rg) in meta.row_groups().iter().enumerate() {
@@ -1582,16 +1618,45 @@ fn drop_unknown_logical(footer: &[u8]) -> Option<Vec<u8>> {
 
 /// The footer without the text annotations (STRING, ENUM and JSON, as
 /// logical or converted types), so that arrow-rs reads text as bytes.
-/// With `all` false, only JSON's.
+/// With `all` false, only JSON's. A top-level BYTE_ARRAY's DECIMAL
+/// annotation (and its scale and precision) goes too, unless it is
+/// repeated, for `byte_decimals` to read (`arrow_meta` reads only those as
+/// bytes).
 fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
+    // The children each open group has yet to give: the depth of the element.
+    let mut open: Vec<i32> = Vec::new();
     rewrite_schema(footer, |fields| {
+        let depth = open.len();
+        if let Some(left) = open.last_mut() {
+            *left -= 1;
+        }
+        let children = fields.iter().find(|f| (f.0, f.1) == (5, 5)).and_then(|(_, _, v)| Thrift { b: &v[..], at: 0 }.i32()).unwrap_or(0);
+        if children > 0 {
+            open.push(children);
+        } else {
+            while open.last() == Some(&0) {
+                open.pop();
+            }
+        }
         let text = fields.iter().any(|(id, ty, v)| match (id, ty) {
             (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 12 || (all && matches!(k, 1 | 4))),
             (6, 5) => Thrift { b: &v[..], at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
             _ => false,
         });
+        let field = |id: i16| fields.iter().find(|f| (f.0, f.1) == (id, 5)).and_then(|(_, _, v)| Thrift { b: &v[..], at: 0 }.i32());
+        // Top-level, BYTE_ARRAY, and not REPEATED (a list).
+        let bytes = depth == 1 && field(1) == Some(6) && field(3) != Some(2);
+        let decimal = bytes
+            && fields.iter().any(|(id, ty, v)| match (id, ty) {
+                (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 5),
+                (6, 5) => Thrift { b: &v[..], at: 0 }.i32() == Some(5),
+                _ => false,
+            });
         if text {
             fields.retain(|f| f.0 != 6 && f.0 != 10);
+        }
+        if decimal {
+            fields.retain(|f| !matches!(f.0, 6 | 7 | 8 | 10));
         }
         Some(())
     })
@@ -2008,6 +2073,52 @@ fn pow10(scale: i8) -> f64 {
     10f64.powi(scale as i32)
 }
 
+/// Whether `v` has more than 15 significant digits (its trailing zeros
+/// not counted): more than a double holds exactly.
+fn too_precise(v: i256) -> bool {
+    match v.to_i128() {
+        Some(v) => {
+            let mut m = v.unsigned_abs();
+            while m != 0 && m % 10 == 0 {
+                m /= 10;
+            }
+            m >= 1_000_000_000_000_000
+        }
+        None => v.to_string().trim_start_matches('-').trim_end_matches('0').len() > 15,
+    }
+}
+
+/// Decimals of at most 15 digits as numbers. One with more digits than
+/// its column declares, which a double may not hold, is an error, as in
+/// 1.1.0: it read as a rounded number, and one beyond 128 bits wrapped
+/// around (2^128 + 5 read as 5).
+fn decimal_numbers<T: DecimalType>(
+    a: &dyn Array,
+    values: &mut Vec<f64>,
+    codes: &mut Vec<u8>,
+    col: &Column,
+    scale: i8,
+    wide: impl Fn(T::Native) -> i256,
+) -> Result<(), Fail> {
+    let at = values.len();
+    let d = a.as_primitive::<T>();
+    if let Some(i) = (0..d.len()).find(|&i| d.is_valid(i) && too_precise(wide(d.value(i)))) {
+        return Err(Fail(-4.0, format!(
+            "column \"{}\": the value {} in row {} has more than 15 significant digits, which a double cannot hold exactly; read the column as text to keep every digit",
+            col.name,
+            d.value_as_string(i),
+            file_row(col.ranges, col.at + i) + 1
+        )));
+    }
+    numbers::<T>(a, values, codes, |v| {
+        let v = wide(v);
+        // Beyond 128 bits (at most 15 digits, then zeros): through text, rounded once.
+        v.to_i128().map_or_else(|| v.to_string().parse::<f64>().unwrap_or(f64::NAN), |v| v as f64) / pow10(scale)
+    });
+    debug_assert_eq!(values.len(), at + d.len());
+    Ok(())
+}
+
 fn add_numbers(a: &dyn Array, values: &mut Vec<f64>, codes: &mut Vec<u8>, col: &Column) -> Result<(), Fail> {
     match a.data_type() {
         DataType::Float64 => {
@@ -2045,11 +2156,11 @@ fn add_numbers(a: &dyn Array, values: &mut Vec<f64>, codes: &mut Vec<u8>, col: &
         DataType::UInt32 => numbers::<UInt32Type>(a, values, codes, f64::from),
         DataType::Date32 => numbers::<Date32Type>(a, values, codes, f64::from),
         DataType::Time32(_) => numbers::<Time32MillisecondType>(a, values, codes, f64::from),
-        DataType::Decimal32(_, s) => numbers::<Decimal32Type>(a, values, codes, |v| v as f64 / pow10(*s)),
-        DataType::Decimal64(_, s) => numbers::<Decimal64Type>(a, values, codes, |v| v as f64 / pow10(*s)),
-        DataType::Decimal128(_, s) => numbers::<Decimal128Type>(a, values, codes, |v| v as f64 / pow10(*s)),
+        DataType::Decimal32(_, s) => decimal_numbers::<Decimal32Type>(a, values, codes, col, *s, |v| i256::from_i128(v.into()))?,
+        DataType::Decimal64(_, s) => decimal_numbers::<Decimal64Type>(a, values, codes, col, *s, |v| i256::from_i128(v.into()))?,
+        DataType::Decimal128(_, s) => decimal_numbers::<Decimal128Type>(a, values, codes, col, *s, i256::from_i128)?,
         // Up to 15 digits in more than 16 bytes, which arrow-rs reads as 256 bits.
-        DataType::Decimal256(_, s) => numbers::<Decimal256Type>(a, values, codes, |v| v.as_i128() as f64 / pow10(*s)),
+        DataType::Decimal256(_, s) => decimal_numbers::<Decimal256Type>(a, values, codes, col, *s, |v| v)?,
         DataType::Int64 => safe_numbers::<Int64Type>(a, values, codes, col, i128::from)?,
         DataType::UInt64 => safe_numbers::<UInt64Type>(a, values, codes, col, i128::from)?,
         DataType::Time64(ArrowUnit::Microsecond) => safe_numbers::<Time64MicrosecondType>(a, values, codes, col, i128::from)?,
@@ -2108,19 +2219,25 @@ fn add_bytes(
                 t => return Err(Fail(-2.0, format!("column \"{}\": a dictionary of {t} is not read as text", col.name))),
             })
         };
-        let mut remap = vec![u32::MAX; values.len()];
+        // Each dictionary code's code here, in a list as long as the
+        // dictionary, or (a dictionary larger than the batch, as one kept
+        // from an earlier call of a read is) in a map as long as the batch.
+        let small = values.len() <= 2 * d.len();
+        let mut list = if small { vec![u32::MAX; values.len()] } else { Vec::new() };
+        let mut map = std::collections::HashMap::new();
         let codes = codes.get_or_insert_with(Vec::new);
         for k in d.keys().iter() {
             codes.push(match k {
                 None => u32::MAX,
                 Some(k) => {
                     let k = k as usize;
-                    if remap[k] == u32::MAX {
-                        remap[k] = ends.len() as u32;
+                    let slot = if small { &mut list[k] } else { map.entry(k).or_insert(u32::MAX) };
+                    if *slot == u32::MAX {
+                        *slot = ends.len() as u32;
                         put(bytes, value(k)?);
                         ends.push(bytes.len() as u32);
                     }
-                    remap[k]
+                    *slot
                 }
             });
         }
@@ -2253,8 +2370,8 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
         roots[k].is_primitive()
             && (matches!(info.logical_type_ref(), Some(LogicalType::Json)) || info.converted_type() == parquet::basic::ConvertedType::JSON)
     };
-    let any_json = (0..roots.len()).any(json);
-    let meta = if state.lossy || any_json {
+    let bytes = (0..roots.len()).any(|k| json(k) || byte_decimal_scale(&state.meta, k).is_some());
+    let meta = if state.lossy || bytes {
         let footer = match &state.footer {
             Some(f) => f.clone(),
             None => footer_bytes(&state.file)?,
@@ -2286,11 +2403,69 @@ fn arrow_meta(state: &State) -> Result<ArrowReaderMetadata, String> {
                 let t = if coded(k) { DataType::Dictionary(Box::new(DataType::Int32), Box::new(text.clone())) } else { text };
                 Arc::new(f.as_ref().clone().with_data_type(t))
             }
+            // A BYTE_ARRAY DECIMAL as bytes, made decimals by `byte_decimals`:
+            // arrow-rs stopped (a panic) on a value of more bytes than its
+            // decimal type, though 5 in 20 bytes is still 5.
+            DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..)
+                if physical(&state.meta, k) == Some(parquet::basic::Type::BYTE_ARRAY) =>
+            {
+                Arc::new(f.as_ref().clone().with_data_type(DataType::Binary))
+            }
             _ => f.clone(),
         })
         .collect();
     let schema = Arc::new(arrow_schema::Schema::new(fields));
     ArrowReaderMetadata::try_new(meta, options.with_schema(schema)).map_err(|e| e.to_string())
+}
+
+/// The scale of top-level field `k` when it is a BYTE_ARRAY DECIMAL, which
+/// `arrow_meta` has arrow-rs read as bytes.
+fn byte_decimal_scale(meta: &ParquetMetaData, k: usize) -> Option<i8> {
+    if physical(meta, k) != Some(parquet::basic::Type::BYTE_ARRAY) {
+        return None;
+    }
+    let field = &meta.file_metadata().schema_descr().root_schema().get_fields()[k];
+    let info = field.get_basic_info();
+    // A repeated one is a list, which arrow-rs reads as one.
+    if info.repetition() == parquet::basic::Repetition::REPEATED {
+        return None;
+    }
+    match info.logical_type_ref() {
+        Some(LogicalType::Decimal(d)) => Some(d.scale as i8),
+        None if info.converted_type() == parquet::basic::ConvertedType::DECIMAL => Some(field.get_scale() as i8),
+        _ => None,
+    }
+}
+
+/// A BYTE_ARRAY DECIMAL's values, big-endian two's complement of 1 to 32
+/// bytes each (as 1.1.0 reads them), as 256-bit decimals.
+fn byte_decimals(a: &dyn Array, scale: i8, col: &Column) -> Result<arrow_array::Decimal256Array, Fail> {
+    let b = a.as_binary::<i32>();
+    let mut out = Vec::with_capacity(b.len());
+    for i in 0..b.len() {
+        let v = b.value(i);
+        if b.is_null(i) {
+            out.push(i256::ZERO);
+            continue;
+        }
+        if v.is_empty() || v.len() > 32 {
+            return Err(Fail(
+                -1.0,
+                format!(
+                    "column \"{}\", row {}: a DECIMAL value of {} bytes; it must take 1 to 32",
+                    col.name,
+                    file_row(col.ranges, col.at + i) + 1,
+                    v.len()
+                ),
+            ));
+        }
+        let mut be = if v[0] & 0x80 != 0 { [0xff; 32] } else { [0; 32] };
+        be[32 - v.len()..].copy_from_slice(v);
+        out.push(i256::from_be_bytes(be));
+    }
+    arrow_array::Decimal256Array::new(out.into(), b.nulls().cloned())
+        .with_precision_and_scale(arrow_schema::DECIMAL256_MAX_PRECISION, scale)
+        .map_err(|e| Fail(-1.0, format!("column \"{}\": {e}", col.name)))
 }
 
 /// Rows per batch, at most: what a batch gives back allows more work (see
@@ -2318,10 +2493,45 @@ fn batch_rows(meta: &ParquetMetaData, fields: &[usize], groups: &[usize]) -> u64
     (BATCH_BYTES / per_row.max(1)).clamp(1, BATCH)
 }
 
+/// `ranges` with those that meet joined.
+fn joined(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, count) in ranges {
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 == start => last.1 += count,
+            _ => out.push((start, count)),
+        }
+    }
+    out
+}
+
+/// Whether the rows of `ranges` are the first of `rest`'s.
+fn begins(rest: &[(u64, u64)], ranges: &[(u64, u64)]) -> bool {
+    let (rest, ranges) = (joined(rest), joined(ranges));
+    rest.len() >= ranges.len()
+        && ranges.iter().zip(&rest).enumerate().all(|(i, (r, p))| r.0 == p.0 && (r.1 == p.1 || (i + 1 == ranges.len() && r.1 < p.1)))
+}
+
+/// The plan's rows from row `at` of them on.
+fn plan_from(plan: &[(u64, u64)], mut at: u64) -> Vec<(u64, u64)> {
+    let mut rest = Vec::new();
+    for &(start, count) in plan {
+        if at >= count {
+            at -= count;
+        } else {
+            rest.push((start + at, count - at));
+            at = 0;
+        }
+    }
+    rest
+}
+
 /// Read the rows of `ranges` ([start, count], ascending and apart) of the
 /// top-level `fields`, each as `modes` says, in one pass, so that a page is
-/// decompressed once however many of its rows are asked for.
-fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]) -> Result<Vec<Out>, Fail> {
+/// decompressed once however many of its rows are asked for. `ranges` are
+/// the plan's rows from row `at` of them on, and arrow-rs's reader of the
+/// plan goes on from the last call's when that call ended at `at`.
+fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)], at: u64) -> Result<Vec<Out>, Fail> {
     let count: u64 = ranges.iter().map(|r| r.1).sum();
     if state.arrow.is_none() {
         state.arrow = Some(arrow_meta(state)?);
@@ -2338,11 +2548,88 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
             _ => Out::Text { bytes: Vec::new(), ends: Vec::new(), missing: Vec::new(), utf16: None, codes: None },
         })
         .collect();
-    let (groups, select) = selection(&meta, ranges);
-    if !groups.is_empty() && count > 0 {
-        let batch = batch_rows(&meta, fields, &groups).min(count);
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(state.file, arrow)
-            .with_projection(ProjectionMask::roots(schema, fields.iter().copied()))
+    if selection(&meta, ranges).0.is_empty() || count == 0 {
+        return Ok(outs);
+    }
+    let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
+    let scales: Vec<Option<i8>> = fields.iter().map(|&f| byte_decimal_scale(&meta, f)).collect();
+    let plan = std::mem::take(&mut state.plan);
+    let got = stream_rows(&mut state.stream, state.file, arrow, &meta, &plan, fields, modes, ranges, at, |batch, got| {
+        let before = text(&outs);
+        for (k, out) in outs.iter_mut().enumerate() {
+            let col = Column { name: names[k], ranges, at: got };
+            let decimals = scales[k].map(|s| byte_decimals(batch.column(k).as_ref(), s, &col)).transpose()?;
+            let a = decimals.as_ref().map_or(batch.column(k).as_ref(), |d| d as &dyn Array);
+            match out {
+                Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
+                Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,
+                Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
+            }
+        }
+        Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
+        Ok(())
+    });
+    let checked = got.and_then(|got| {
+        if got as u64 != count {
+            return Err(Fail(
+                -1.0,
+                format!("the file holds {got} of the {count} rows asked for: its pages hold fewer values than its footer says"),
+            ));
+        }
+        check_int96(state, &plan, fields, &names, &outs, ranges, at)
+    });
+    state.plan = plan;
+    checked?;
+    Ok(outs)
+}
+
+/// Give `each` the next `ranges`' rows (the plan's from row `at` of them on)
+/// of the top-level `fields` (`key` telling reads of them apart), batch by
+/// batch with the rows given before it, from the reader in `slot` when it
+/// goes on from there, else from a new one; the rows given.
+#[allow(clippy::too_many_arguments)]
+fn stream_rows(
+    slot: &mut Option<Stream>,
+    file: Host,
+    arrow: ArrowReaderMetadata,
+    meta: &ParquetMetaData,
+    plan: &[(u64, u64)],
+    fields: &[usize],
+    key: &[u8],
+    ranges: &[(u64, u64)],
+    at: u64,
+    mut each: impl FnMut(&arrow_array::RecordBatch, usize) -> Result<(), Fail>,
+) -> Result<usize, Fail> {
+    let count: u64 = ranges.iter().map(|r| r.1).sum();
+    if !slot.as_ref().is_some_and(|s| s.done == Some(at) && at + count <= s.end && s.fields == fields && s.modes == key) {
+        *slot = None;
+        // The plan from `at` on, when it begins with `ranges` (as each call
+        // of a read's does), to the end of the row group this call is in (so
+        // that a batch's size is chosen for each, as for a call); else
+        // `ranges` alone, in a reader no call goes on from.
+        // A call of rows in more than one row group has a reader of its own.
+        let mut end = 0u64;
+        for g in meta.row_groups() {
+            end += g.num_rows().max(0) as u64;
+            if end > ranges[0].0 {
+                break;
+            }
+        }
+        let mut rest = plan_from(plan, at);
+        let planned = ranges.last().is_some_and(|r| r.0 + r.1 <= end) && begins(&rest, ranges);
+        if planned {
+            rest.retain(|r| r.0 < end);
+            if let Some(r) = rest.last_mut() {
+                r.1 = r.1.min(end - r.0);
+            }
+        } else {
+            rest = ranges.to_vec();
+        }
+        let (groups, select) = selection(meta, &rest);
+        let total: u64 = rest.iter().map(|r| r.1).sum();
+        let batch = batch_rows(meta, fields, &groups).min(total);
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow)
+            .with_projection(ProjectionMask::roots(meta.file_metadata().schema_descr(), fields.iter().copied()))
             .with_row_groups(groups)
             .with_row_selection(RowSelection::from(select))
             .with_batch_size(batch as usize)
@@ -2350,32 +2637,29 @@ fn read(state: &mut State, fields: &[usize], modes: &[u8], ranges: &[(u64, u64)]
             .with_row_selection_policy(RowSelectionPolicy::Selectors)
             .build()
             .map_err(|e| e.to_string())?;
-        let mut at = 0;
-        let text = |outs: &[Out]| outs.iter().map(|o| if let Out::Text { bytes, .. } = o { bytes.len() as u64 } else { 0 }).sum::<u64>();
-        for batch in reader {
-            let batch = batch.map_err(|e| e.to_string())?;
-            let before = text(&outs);
-            for (k, out) in outs.iter_mut().enumerate() {
-                let a = batch.column(k).as_ref();
-                let col = Column { name: names[k], ranges, at };
-                match out {
-                    Out::Number { values, codes } => add_numbers(a, values, codes, &col)?,
-                    Out::BigInt { values, codes } => add_bigints(a, values, codes, &col)?,
-                    Out::Text { bytes, ends, missing, codes, .. } => add_bytes(a, bytes, ends, missing, codes, modes[k] == TEXT, &col)?,
-                }
-            }
-            Work::allow((text(&outs) - before).saturating_mul(WORK_PER_TEXT));
-            at += batch.num_rows();
-        }
-        if at as u64 != count {
-            return Err(Fail(
-                -1.0,
-                format!("the file holds {at} of the {count} rows asked for: its pages hold fewer values than its footer says"),
-            ));
-        }
-        check_int96(state, fields, &names, &outs, ranges, count)?;
+        let end = at + total;
+        *slot = Some(Stream { fields: fields.to_vec(), modes: key.to_vec(), done: planned.then_some(at), end, reader, pending: None });
     }
-    Ok(outs)
+    let stream = slot.as_mut().expect("set above");
+    let mut got = 0usize;
+    while (got as u64) < count {
+        let batch = match stream.pending.take() {
+            Some(b) => b,
+            None => match stream.reader.next() {
+                Some(b) => b.map_err(|e| e.to_string())?,
+                None => break,
+            },
+        };
+        // The rows past this call's go to the next call.
+        let need = (count as usize - got).min(batch.num_rows());
+        if need < batch.num_rows() {
+            stream.pending = Some(batch.slice(need, batch.num_rows() - need));
+        }
+        each(&batch.slice(0, need), got)?;
+        got += need;
+    }
+    stream.done = stream.done.map(|d| d + got as u64);
+    Ok(got)
 }
 
 /// The top-level field `k`'s physical type, unless it is a group.
@@ -2388,7 +2672,15 @@ fn physical(meta: &ParquetMetaData, k: usize) -> Option<parquet::basic::Type> {
 /// not hold (before 1677 or after 2262, as Spark writes 9999-12-31):
 /// arrow-rs wraps those around. The INT96 columns are read again in
 /// seconds, which hold them, and compared.
-fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out], ranges: &[(u64, u64)], count: u64) -> Result<(), Fail> {
+fn check_int96(
+    state: &mut State,
+    plan: &[(u64, u64)],
+    fields: &[usize],
+    names: &[&str],
+    outs: &[Out],
+    ranges: &[(u64, u64)],
+    at: u64,
+) -> Result<(), Fail> {
     let int96: Vec<usize> = (0..fields.len()).filter(|&k| physical(&state.meta, fields[k]) == Some(parquet::basic::Type::INT96)).collect();
     if int96.is_empty() {
         return Ok(());
@@ -2414,20 +2706,9 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
         state.seconds = Some(ArrowReaderMetadata::try_new(state.meta.clone(), options.with_schema(schema)).map_err(|e| e.to_string())?);
     }
     let seconds = state.seconds.clone().expect("set above");
-    let descr = state.meta.file_metadata().schema_descr();
-    let (groups, select) = selection(&state.meta, ranges);
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(state.file, seconds)
-        .with_projection(ProjectionMask::roots(descr, int96.iter().map(|&k| fields[k])))
-        .with_row_groups(groups)
-        .with_row_selection(RowSelection::from(select))
-        .with_batch_size(count.clamp(1, BATCH) as usize)
-        // Skip the rows between those asked for: a mask would decode them.
-        .with_row_selection_policy(RowSelectionPolicy::Selectors)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut at = 0usize;
-    for batch in reader {
-        let batch = batch.map_err(|e| e.to_string())?;
+    let meta = state.meta.clone();
+    let columns: Vec<usize> = int96.iter().map(|&k| fields[k]).collect();
+    stream_rows(&mut state.seconds_stream, state.file, seconds, &meta, plan, &columns, &[], ranges, at, |batch, at| {
         for (j, &k) in int96.iter().enumerate() {
             let s = batch.column(j).as_primitive::<TimestampSecondType>();
             for i in 0..s.len() {
@@ -2446,8 +2727,8 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
                 }
             }
         }
-        at += batch.num_rows();
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2460,7 +2741,7 @@ fn check_int96(state: &mut State, fields: &[usize], names: &[&str], outs: &[Out]
 /// # Safety
 /// `fields` and `modes` hold `n` values each, `ranges` `2 * r` little-endian f64s.
 #[no_mangle]
-pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize, ranges: *const u8, r: usize) -> f64 {
+pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize, ranges: *const u8, r: usize, at: f64) -> f64 {
     let fields: Vec<usize> = std::slice::from_raw_parts(fields, n).iter().map(|&f| f as usize).collect();
     let modes = std::slice::from_raw_parts(modes, n).to_vec();
     // Little-endian f64s, read bytewise: the buffer need not be aligned.
@@ -2471,16 +2752,24 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
         state.outs.clear();
         state.directory.clear();
         let meter = Meter::start(values);
-        let mut outs = match read(state, &fields, &modes, &ranges) {
+        let at = at as u64;
+        let mut outs = match read(state, &fields, &modes, &ranges, at) {
             // Text that is not UTF-8: from now on, text is read as bytes and
             // each value that is not UTF-8 mended.
             Err(Fail(_, e)) if !state.lossy && e.contains("non UTF-8") => {
                 state.lossy = true;
                 state.arrow = None;
-                read(state, &fields, &modes, &ranges)?
+                state.stream = None;
+                state.seconds_stream = None;
+                read(state, &fields, &modes, &ranges, at)
             }
-            r => r?,
-        };
+            r => r,
+        }
+        // A reader that failed is not gone on from.
+        .inspect_err(|_| {
+            state.stream = None;
+            state.seconds_stream = None;
+        })?;
         drop(meter);
         // The directory: per column, its kind and five (pointer, length)
         // pairs; lengths count elements.
@@ -2521,6 +2810,26 @@ pub unsafe extern "C" fn pq_read(fields: *const u32, modes: *const u8, n: usize,
             state.directory.extend_from_slice(&d);
         }
         state.outs = outs;
+        Ok(0.0)
+    })
+}
+
+/// The rows of the read to come, `r` ranges at `ranges` as `pq_read` takes
+/// them, which its calls then ask for in order (`at` each call's first row
+/// of them); `r` = 0 when the read is done. Either way, the reader the last
+/// read kept is dropped.
+///
+/// # Safety
+/// `ranges` holds `2 * r` little-endian f64s.
+#[no_mangle]
+pub unsafe extern "C" fn pq_plan(ranges: *const u8, r: usize) -> f64 {
+    let f = |b: &[u8]| f64::from_le_bytes(b.try_into().expect("8 bytes")) as u64;
+    let plan: Vec<(u64, u64)> =
+        if r == 0 { Vec::new() } else { std::slice::from_raw_parts(ranges, 16 * r).chunks(16).map(|p| (f(&p[..8]), f(&p[8..]))).collect() };
+    with_state(|state| {
+        state.stream = None;
+        state.seconds_stream = None;
+        state.plan = plan;
         Ok(0.0)
     })
 }
@@ -2627,6 +2936,29 @@ mod tests {
         let many: Vec<_> = (0..=MAX_CHUNKS as i64).map(|k| (1, 4 + k, 1)).collect();
         let (c, why) = code(&meta(&many)).unwrap();
         assert!(c == -3.0 && why.contains("column chunks"), "{why}");
+    }
+
+    // Only a top-level, not repeated, BYTE_ARRAY DECIMAL loses its
+    // annotation: arrow-rs is told to read only those as bytes, and refused
+    // the whole schema when a nested or repeated one lost it too.
+    #[test]
+    fn only_top_level_byte_array_decimals_lose_their_annotation() {
+        use parquet::basic::ConvertedType;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+        let schema = parse_message_type(
+            "message s { required binary d (DECIMAL(5,1)); optional group l (LIST) { repeated group list { optional binary element (DECIMAL(5,1)); } } repeated binary r (DECIMAL(5,1)); required int32 x; }",
+        )
+        .unwrap();
+        let mut file = Vec::new();
+        SerializedFileWriter::new(&mut file, Arc::new(schema), Default::default()).unwrap().close().unwrap();
+        let n = file.len();
+        let length = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
+        let footer = drop_text(&file[n - 8 - length..n - 8], false).unwrap();
+        let meta = ParquetMetaDataReader::decode_metadata(&footer).unwrap();
+        let descr = meta.file_metadata().schema_descr();
+        let converted: Vec<_> = (0..descr.num_columns()).map(|l| descr.column(l).converted_type()).collect();
+        assert_eq!(converted, [ConvertedType::NONE, ConvertedType::DECIMAL, ConvertedType::DECIMAL, ConvertedType::NONE]);
     }
 
     // A column of nulls only is `.` in every row, read as numbers or as

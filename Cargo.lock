@@ -529,6 +529,7 @@ name = "pqparser"
 version = "0.0.4"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "base64",

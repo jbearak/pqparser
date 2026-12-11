@@ -314,6 +314,69 @@ test("column chunks that share bytes are refused", () => {
   }
 });
 
+test("a whole read of one large page fetches and decodes it once, not once per call", () => {
+  // One page of 2^20 INT32 rows (4 MB), read in calls of 2^18 rows: each
+  // call's reader fetched and decoded the page again, so its bytes were
+  // read 4 times (and a page of 2^22 rows 16 times: quadratic).
+  const n = 1 << 20;
+  const body = Buffer.from(Int32Array.from({ length: n }, (_, i) => i - 5).buffer);
+  const b = parquet({ rows: n, values: n, body });
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  read = 0;
+  const [c] = r.readColumns([0]);
+  assert.ok(read < 1.5 * b.length, `${read} bytes read of a file of ${b.length}`);
+  assert.deepEqual([c.values[0], c.values[n >> 1], c.values[n - 1]], [-5, (n >> 1) - 5, n - 6]);
+  // Windows, rows asked for apart, and the whole again agree with it.
+  assert.deepEqual([...r.readColumns([0], { start: 300000, count: 500000 })[0].values], [...c.values.subarray(300000, 800000)]);
+  const rows = [5, 262143, 262144, 262145, 600000, 600001, n - 1];
+  assert.deepEqual(r.readRowsAt(rows).map((row) => row[0]), rows.map((i) => c.values[i]));
+  assert.deepEqual([...r.readColumns([0])[0].values], [...c.values]);
+});
+
+test("INT96 timestamps in one large page are fetched about twice in a whole read, and one past 2262 in a later call is still refused", () => {
+  // The values are read again in seconds to find those nanoseconds do not
+  // hold; that second reader too was made anew for every call.
+  const n = (1 << 18) + 3;
+  const file = (lastDay) => {
+    const body = Buffer.alloc(12 * n);
+    for (let i = 0; i < n; i++) body.writeUInt32LE(i === n - 1 ? lastDay : 2440588, 12 * i + 8);
+    return parquet({ rows: n, values: n, schema: [{ name: "t", type: 3, rep: 0 }], type: 3, body });
+  };
+  const b = file(2440589);
+  let read = 0;
+  const r = new pq.ParquetReader((into, at) => {
+    into.set(b.subarray(at, at + into.length));
+    read += into.length;
+  }, b.length);
+  read = 0;
+  const [c] = r.readColumns([0]);
+  assert.ok(read < 2.5 * b.length, `${read} bytes read of a file of ${b.length}`);
+  assert.deepEqual([c.values[0], c.values[n - 1]], [0n, 86400000000000n]);
+  // 9999-12-31 in the last row, the second call's.
+  const e = thrown(() => pq.openParquet(file(5373484)).readColumns([0]));
+  assert.equal(e.code, "DTA_INVALID", e.message);
+  assert.match(e.message, new RegExp(`row ${n} is \\d+ seconds from 1970`));
+});
+
+test("text found not to be UTF-8 in a later call of a read is mended there, the rows before kept", () => {
+  // One page of 2^18 + 3 values, the last not UTF-8: the read goes on from
+  // the call that found it with text read as bytes.
+  const n = (1 << 18) + 3;
+  const value = (v) => Buffer.concat([Buffer.from(Uint32Array.of(v.length).buffer), v]);
+  const a = value(Buffer.from("a"));
+  const body = Buffer.concat([...Array.from({ length: n - 1 }, () => a), value(Buffer.from([0x62, 0xff]))]);
+  const b = parquet({ rows: n, values: n, schema: [{ name: "s", type: BYTE_ARRAY, rep: 0, ct: 0 }], type: BYTE_ARRAY, body });
+  const [c] = pq.openParquet(b).readColumns([0]);
+  assert.equal(c.values.length, n);
+  assert.ok(c.values.slice(0, n - 1).every((v) => v === "a"));
+  assert.equal(c.values[n - 1], "b\uFFFD");
+  assert.deepEqual(pq.openParquet(b).readRows(n - 2, 2), [["a"], ["b\uFFFD"]]);
+});
+
 test("a window over many small pages reads each byte of the file about once", () => {
   // Each page header was read through a buffer of its own, 64 KiB a page:
   // 12 GB for a window of 200,000 pages of a 4 MB file.
@@ -368,6 +431,120 @@ test("a row group of more rows than wasm32 counts is refused, not read wrong", (
   const four = pq.openParquet(parquet({ rows: g, groups: 4, values: g - 1, schema: x, body: levels([[g - 1, 0]]), after: seven }));
   assert.equal(four.info.nobs, 2 ** 32);
   assert.deepEqual(four.readRowsAt([g - 1, 2 ** 32 - 1]).map((row) => row[0]), [7, 7]);
+  // As rows of no columns: more than an array holds, a coded error.
+  assert.equal(thrown(() => four.readRows(0, 2 ** 32, [])).code, "DTA_TOO_LARGE");
+});
+
+test("a footer of more columns than the chunk cap, and no row groups, is refused, not opened until Node runs out of heap", () => {
+  // No row groups, so no column chunks for the 1M-chunk cap to count: 4.5
+  // million columns (a 104 MB file) ended Node at a 2 GB heap as it opened.
+  const footer = (n) => {
+    const head = new Thrift().i32(1, 1);
+    head.head(2, 9).listHead(n + 1, 12);
+    head.inner((t) => t.binary(4, "schema").i32(5, n));
+    const leaf = Buffer.from(new Thrift().i32(1, INT32).i32(3, 0).binary(4, "c").end());
+    const tail = new Thrift();
+    tail.last[0] = 2;
+    tail.i64(3, 0).head(4, 9).byte(0x0c); // an empty list of row groups
+    const meta = Buffer.concat([Buffer.from(head.b), Buffer.alloc(leaf.length * n).fill(leaf), Buffer.from(tail.end())]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32LE(meta.length);
+    return Buffer.concat([Buffer.from("PAR1"), meta, len, Buffer.from("PAR1")]);
+  };
+  const e = thrown(() => pq.openParquet(footer(1_000_001)));
+  assert.equal(e.code, "DTA_TOO_LARGE", e.message);
+  assert.match(e.message, /1000001 columns, more than the 1000000/);
+  assert.equal(pq.openParquet(footer(3)).variables.length, 3);
+});
+
+test("a DECIMAL of more digits than a double holds is refused, as in 1.1.0, not rounded or wrapped around", () => {
+  // DECIMAL(10, s), read as numbers. 2^128 + 5 in 32 bytes read as 5, and
+  // 2^53 + 1 as 2^53.
+  const fixed = (v, n) => {
+    const b = Buffer.alloc(n);
+    for (let i = n - 1, x = BigInt.asUintN(8 * n, v); i >= 0; i--, x >>= 8n) b[i] = Number(x & 255n);
+    return b;
+  };
+  const cases = [
+    [2n ** 128n + 5n, 0, 32, "340282366920938463463374607431768211461"],
+    [2n ** 53n + 1n, 0, 8, "9007199254740993"],
+    [-(10n ** 15n) - 1n, 2, 16, "-10000000000000.01"],
+    [10n ** 15n + 1n, 0, 8, "1000000000000001"],
+    [10n ** 15n - 1n, 0, 16, null],
+    [-(10n ** 30n), 2, 32, null],
+    [123456789012345n * 10n ** 20n, 0, 16, null],
+  ];
+  for (const [v, scale, n, refused] of cases) {
+    // INT64 (little-endian) for 8 bytes, else FIXED_LEN_BYTE_ARRAY.
+    const leaf = n === 8 ? { type: 2 } : { type: 7, len: n };
+    const body = n === 8 ? fixed(v, 8).reverse() : fixed(v, n);
+    const b = parquet({ rows: 1, schema: [{ name: "d", rep: 0, ct: 5, scale, precision: 10, ...leaf }], type: leaf.type, body, values: 1 });
+    const read = (m) => {
+      try {
+        return m.openParquet(b).readColumns([0])[0].values[0];
+      } catch (e) {
+        return e;
+      }
+    };
+    const [ours, theirs] = [read(pq), read(old)];
+    if (refused) {
+      assert.equal(ours.code, "DTA_INVALID", `${v}: ${ours}`);
+      assert.ok(ours instanceof RangeError && theirs instanceof RangeError, `${v}: ${ours}`);
+      assert.match(ours.message, new RegExp(`the value ${refused} in row 1 has more than 15 significant digits`));
+      assert.equal(theirs.code, "DTA_INVALID");
+    } else {
+      assert.equal(ours, Number(v) / 10 ** scale, `${v}`);
+      assert.equal(ours, theirs, `${v}`);
+    }
+  }
+});
+
+test("an empty row group whose codec is not read does not stop a read of the rows around it", () => {
+  // Row groups of 1, 0 and 1 rows, the empty one LZO: a read of rows 0 to 1
+  // counted it as reached and refused, while each row alone read.
+  const b = parquet({ rows: 1, groups: 3, rowsOf: (g) => (g === 1 ? 0 : 1), codecOf: (k) => (k === 1 ? 3 : 0), body: Buffer.from([7, 0, 0, 0]) });
+  const r = pq.openParquet(b);
+  assert.deepEqual(r.info.rowGroups.map((g) => g.rows), [1, 0, 1]);
+  assert.deepEqual(r.readRows(0, 2), [[7], [7]]);
+  assert.deepEqual([...r.readColumns([0])[0].values], [7, 7]);
+});
+
+test("a BYTE_ARRAY DECIMAL of more bytes than its type takes reads as 1.1.0 reads it, not stopping the reader", () => {
+  // 5 and -5 sign-extended to 20 bytes, 7 in 1: arrow-rs panicked on more
+  // than 16 bytes for DECIMAL(10, 0), and the reader stopped for good.
+  const ba = (b) => Buffer.concat([Buffer.from(Uint32Array.of(b.length).buffer), b]);
+  const five = Buffer.alloc(20);
+  five[19] = 5;
+  const minusFive = Buffer.alloc(20, 0xff);
+  minusFive[19] = 0xfb;
+  const file = (...values) => parquet({ rows: values.length, values: values.length, schema: [{ name: "d", type: BYTE_ARRAY, rep: 0, ct: 5, scale: 1, precision: 10 }], type: BYTE_ARRAY, body: Buffer.concat(values.map(ba)) });
+  const b = file(five, minusFive, Buffer.from([7]));
+  const r = pq.openParquet(b);
+  assert.deepEqual([...r.readColumns([0])[0].values], [0.5, -0.5, 0.7]);
+  assert.deepEqual([...r.readColumns([0])[0].values], [...old.openParquet(b).readColumns([0])[0].values]);
+  assert.deepEqual(r.readRows(2, 1), [[0.7]]);
+  // Of no bytes, or more than 32: damaged, as in 1.1.0, and the reader goes on.
+  for (const bad of [Buffer.alloc(0), Buffer.alloc(33)]) {
+    const r = pq.openParquet(file(Buffer.from([7]), bad));
+    const e = thrown(() => r.readColumns([0]));
+    assert.equal(e.code, "DTA_CORRUPT");
+    assert.match(e.message, new RegExp(`row 2: a DECIMAL value of ${bad.length} bytes; it must take 1 to 32`));
+    assert.equal(thrown(() => old.openParquet(file(Buffer.from([7]), bad)).readColumns([0])).message, e.message);
+    assert.deepEqual(r.readRows(0, 1), [[0.7]]);
+  }
+});
+
+test("a repeated BYTE_ARRAY DECIMAL keeps its type, so the columns beside it read", () => {
+  // JSON beside it has the footer read again with annotations dropped; the
+  // repeated DECIMAL's went too, and arrow-rs refused every column.
+  const schema = [
+    { name: "r", type: BYTE_ARRAY, rep: 2, ct: 5, scale: 1, precision: 5 },
+    { name: "j", type: BYTE_ARRAY, rep: 0, ct: 19 },
+    { name: "x", type: INT32, rep: 0 },
+  ];
+  const r = pq.openParquet(parquet({ rows: 1, schema, body: Buffer.from([7, 0, 0, 0]) }));
+  assert.equal(r.variables[0].role, "nested");
+  assert.deepEqual(r.readRows(0, 1, [2]), [[7]]);
 });
 
 test("a negative row count is refused", () => {

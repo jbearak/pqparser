@@ -14,7 +14,8 @@ interface Exports {
   pq_open(len: number): number;
   pq_meta(): number;
   pq_key_value(k: number): number;
-  pq_read(fields: number, modes: number, n: number, ranges: number, r: number): number;
+  pq_plan(ranges: number, r: number): number;
+  pq_read(fields: number, modes: number, n: number, ranges: number, r: number, at: number): number;
   pq_directory(): number;
   pq_read_end(): void;
   pq_refused(): number;
@@ -107,8 +108,10 @@ export class Core {
     if (failed) throw dtaError("DTA_IO", "reading the file failed", failed.cause);
     if (pointer) return r >>> 0;
     // -1: the file is damaged; -2: a column cannot be read as asked; -3:
-    // the file is larger than the module reads (src/lib.rs).
+    // the file is larger than the module reads; -4: a value is beyond what
+    // a column read as asked holds (src/lib.rs).
     if (r === -2) throw dtaError("DTA_INVALID", this.text(), undefined, TypeError);
+    if (r === -4) throw dtaError("DTA_INVALID", this.text(), undefined, RangeError);
     if (r === -3) throw dtaError("DTA_TOO_LARGE", this.text());
     if (r < 0 && overworked) throw dtaError("DTA_TOO_LARGE", `${this.text()} (${overworkedWhy(overworked)})`);
     if (r < 0) throw dtaError(refused ? "DTA_TOO_LARGE" : "DTA_CORRUPT", this.text());
@@ -151,6 +154,11 @@ export class Core {
   /** Free what the last read kept, unless the instance stopped. */
   readEnd(): void {
     if (!this.stopped) this.x.pq_read_end();
+  }
+
+  /** Drop the reader a read's calls kept (see `pq_plan`), unless the instance stopped. */
+  planEnd(): void {
+    if (!this.stopped) this.x.pq_plan(0, 0);
   }
 
   get exports(): Exports {

@@ -66,7 +66,8 @@ their levels, and DOUBLE columns written wider because they hold `.a` to
 27. Codecs: none, snappy, gzip, zstd, brotli, LZ4_RAW and LZ4 (in
 Hadoop's framing, or without it, as some writers made it): all but LZO,
 which arrow-rs does not read. DECIMAL of up to 15 digits reads as
-numbers; of more, as text with every digit, as 1.1.0 read it.
+numbers (a value of more digits than that is an error); of more, as text
+with every digit, as 1.1.0 read it.
 
 Beyond 1.1.0 (see "Differences"): FLOAT16 as numbers, GEOMETRY and
 GEOGRAPHY as bytes (well-known binary, as pyarrow reads them), and a
