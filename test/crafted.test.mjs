@@ -534,6 +534,19 @@ test("a BYTE_ARRAY DECIMAL of more bytes than its type takes reads as 1.1.0 read
   }
 });
 
+test("a repeated BYTE_ARRAY DECIMAL keeps its type, so the columns beside it read", () => {
+  // JSON beside it has the footer read again with annotations dropped; the
+  // repeated DECIMAL's went too, and arrow-rs refused every column.
+  const schema = [
+    { name: "r", type: BYTE_ARRAY, rep: 2, ct: 5, scale: 1, precision: 5 },
+    { name: "j", type: BYTE_ARRAY, rep: 0, ct: 19 },
+    { name: "x", type: INT32, rep: 0 },
+  ];
+  const r = pq.openParquet(parquet({ rows: 1, schema, body: Buffer.from([7, 0, 0, 0]) }));
+  assert.equal(r.variables[0].role, "nested");
+  assert.deepEqual(r.readRows(0, 1, [2]), [[7]]);
+});
+
 test("a negative row count is refused", () => {
   assert.equal(thrown(() => pq.openParquet(parquet({ rows: -5, body: Buffer.alloc(4) }))).code, "DTA_CORRUPT");
 });

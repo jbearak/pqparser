@@ -1619,8 +1619,9 @@ fn drop_unknown_logical(footer: &[u8]) -> Option<Vec<u8>> {
 /// The footer without the text annotations (STRING, ENUM and JSON, as
 /// logical or converted types), so that arrow-rs reads text as bytes.
 /// With `all` false, only JSON's. A top-level BYTE_ARRAY's DECIMAL
-/// annotation (and its scale and precision) goes too, for `byte_decimals`
-/// to read (`arrow_meta` reads only those as bytes).
+/// annotation (and its scale and precision) goes too, unless it is
+/// repeated, for `byte_decimals` to read (`arrow_meta` reads only those as
+/// bytes).
 fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
     // The children each open group has yet to give: the depth of the element.
     let mut open: Vec<i32> = Vec::new();
@@ -1642,7 +1643,9 @@ fn drop_text(footer: &[u8], all: bool) -> Option<Vec<u8>> {
             (6, 5) => Thrift { b: &v[..], at: 0 }.i32().is_some_and(|c| c == 19 || (all && matches!(c, 0 | 4))),
             _ => false,
         });
-        let bytes = depth == 1 && fields.iter().any(|(id, ty, v)| (*id, *ty) == (1, 5) && Thrift { b: &v[..], at: 0 }.i32() == Some(6));
+        let field = |id: i16| fields.iter().find(|f| (f.0, f.1) == (id, 5)).and_then(|(_, _, v)| Thrift { b: &v[..], at: 0 }.i32());
+        // Top-level, BYTE_ARRAY, and not REPEATED (a list).
+        let bytes = depth == 1 && field(1) == Some(6) && field(3) != Some(2);
         let decimal = bytes
             && fields.iter().any(|(id, ty, v)| match (id, ty) {
                 (10, 12) => logical_of(v).is_some_and(|(k, _)| k == 5),
@@ -2423,6 +2426,10 @@ fn byte_decimal_scale(meta: &ParquetMetaData, k: usize) -> Option<i8> {
     }
     let field = &meta.file_metadata().schema_descr().root_schema().get_fields()[k];
     let info = field.get_basic_info();
+    // A repeated one is a list, which arrow-rs reads as one.
+    if info.repetition() == parquet::basic::Repetition::REPEATED {
+        return None;
+    }
     match info.logical_type_ref() {
         Some(LogicalType::Decimal(d)) => Some(d.scale as i8),
         None if info.converted_type() == parquet::basic::ConvertedType::DECIMAL => Some(field.get_scale() as i8),
@@ -2597,20 +2604,20 @@ fn stream_rows(
     if !slot.as_ref().is_some_and(|s| s.done == Some(at) && at + count <= s.end && s.fields == fields && s.modes == key) {
         *slot = None;
         // The plan from `at` on, when it begins with `ranges` (as each call
-        // of a read's does), to the end of the row group this call ends in
-        // (so that a batch's size is chosen again in each, as for a call);
-        // else `ranges` alone, in a reader no call goes on from.
-        let mut rest = plan_from(plan, at);
-        let planned = begins(&rest, ranges);
-        if planned {
-            let last = ranges.last().map_or(0, |r| r.0 + r.1 - 1);
-            let mut end = 0u64;
-            for g in meta.row_groups() {
-                end += g.num_rows().max(0) as u64;
-                if end > last {
-                    break;
-                }
+        // of a read's does), to the end of the row group this call is in (so
+        // that a batch's size is chosen for each, as for a call); else
+        // `ranges` alone, in a reader no call goes on from.
+        // A call of rows in more than one row group has a reader of its own.
+        let mut end = 0u64;
+        for g in meta.row_groups() {
+            end += g.num_rows().max(0) as u64;
+            if end > ranges[0].0 {
+                break;
             }
+        }
+        let mut rest = plan_from(plan, at);
+        let planned = ranges.last().is_some_and(|r| r.0 + r.1 <= end) && begins(&rest, ranges);
+        if planned {
             rest.retain(|r| r.0 < end);
             if let Some(r) = rest.last_mut() {
                 r.1 = r.1.min(end - r.0);
@@ -2931,16 +2938,16 @@ mod tests {
         assert!(c == -3.0 && why.contains("column chunks"), "{why}");
     }
 
-    // Only a top-level BYTE_ARRAY DECIMAL loses its annotation: arrow-rs is
-    // told to read only those as bytes, and refused the whole schema when a
-    // nested one lost it too.
+    // Only a top-level, not repeated, BYTE_ARRAY DECIMAL loses its
+    // annotation: arrow-rs is told to read only those as bytes, and refused
+    // the whole schema when a nested or repeated one lost it too.
     #[test]
     fn only_top_level_byte_array_decimals_lose_their_annotation() {
         use parquet::basic::ConvertedType;
         use parquet::file::writer::SerializedFileWriter;
         use parquet::schema::parser::parse_message_type;
         let schema = parse_message_type(
-            "message s { required binary d (DECIMAL(5,1)); optional group l (LIST) { repeated group list { optional binary element (DECIMAL(5,1)); } } required int32 x; }",
+            "message s { required binary d (DECIMAL(5,1)); optional group l (LIST) { repeated group list { optional binary element (DECIMAL(5,1)); } } repeated binary r (DECIMAL(5,1)); required int32 x; }",
         )
         .unwrap();
         let mut file = Vec::new();
@@ -2951,7 +2958,7 @@ mod tests {
         let meta = ParquetMetaDataReader::decode_metadata(&footer).unwrap();
         let descr = meta.file_metadata().schema_descr();
         let converted: Vec<_> = (0..descr.num_columns()).map(|l| descr.column(l).converted_type()).collect();
-        assert_eq!(converted, [ConvertedType::NONE, ConvertedType::DECIMAL, ConvertedType::NONE]);
+        assert_eq!(converted, [ConvertedType::NONE, ConvertedType::DECIMAL, ConvertedType::DECIMAL, ConvertedType::NONE]);
     }
 
     // A column of nulls only is `.` in every row, read as numbers or as
