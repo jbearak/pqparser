@@ -433,6 +433,16 @@ test("a DECIMAL of more digits than a double holds is refused, as in 1.1.0, not 
   }
 });
 
+test("an empty row group whose codec is not read does not stop a read of the rows around it", () => {
+  // Row groups of 1, 0 and 1 rows, the empty one LZO: a read of rows 0 to 1
+  // counted it as reached and refused, while each row alone read.
+  const b = parquet({ rows: 1, groups: 3, rowsOf: (g) => (g === 1 ? 0 : 1), codecOf: (k) => (k === 1 ? 3 : 0), body: Buffer.from([7, 0, 0, 0]) });
+  const r = pq.openParquet(b);
+  assert.deepEqual(r.info.rowGroups.map((g) => g.rows), [1, 0, 1]);
+  assert.deepEqual(r.readRows(0, 2), [[7], [7]]);
+  assert.deepEqual([...r.readColumns([0])[0].values], [7, 7]);
+});
+
 test("a negative row count is refused", () => {
   assert.equal(thrown(() => pq.openParquet(parquet({ rows: -5, body: Buffer.alloc(4) }))).code, "DTA_CORRUPT");
 });

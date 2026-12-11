@@ -766,12 +766,13 @@ export class ParquetReader implements TableReader {
     if (count > 0 && this.info.compression.some((c) => !CODECS.has(c))) {
       // The row groups the ranges reach, in one pass over both (each in row
       // order): one pass for each group and range in turn took time of their
-      // product. With rows to read, no range is empty.
+      // product. With rows to read, no range is empty; an empty group,
+      // which no read decodes, is never reached.
       const reached: number[] = [];
       for (let g = 0, i = 0; g < groups.length && i < ranges.length; g++) {
         const { firstRow, rows } = groups[g];
         while (i < ranges.length && ranges[i][0] + ranges[i][1] <= firstRow) i++;
-        if (i < ranges.length && ranges[i][0] < firstRow + rows) reached.push(g);
+        if (rows > 0 && i < ranges.length && ranges[i][0] < firstRow + rows) reached.push(g);
       }
       for (const [j, k] of distinct.entries()) {
         for (const g of reached) {

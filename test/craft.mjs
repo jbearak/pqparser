@@ -94,7 +94,7 @@ export const BROTLI = 4;
  * - `header(t)`: more page header fields; `footer(t)`: more footer fields;
  *   `chunkMeta(t)`: more fields of each chunk's ColumnMetaData (after field 11);
  * - `kv`: key-value metadata; `rowGroup`: false for none; `groups`: how many
- *   row groups, each of `rows` rows (default 1);
+ *   row groups, each of `rows` rows (default 1), or `rowsOf(g)` the `g`th's;
  * - `shared`: every chunk of every row group points at one page;
  * - `offsetIndex`: bytes put after the pages, each chunk's offset index;
  *   `pageIndex`: each chunk an offset index of its page; `pad`: bytes after the pages;
@@ -105,6 +105,7 @@ export const BROTLI = 4;
 export function parquet(o) {
   const leaves = o.schema ?? [{ name: "x", type: INT32, rep: 0 }];
   const rows = o.rows ?? 1;
+  const rowsOf = (g) => o.rowsOf?.(g) ?? rows;
   // `typeWire`: the page type's varint as written, not ZigZag-encoded.
   const header = (o.typeWire === undefined ? new Thrift().i32(1, o.dictionary ? 2 : 0) : new Thrift().head(1, 5).varint(o.typeWire))
     .i32(2, o.uncompressed ?? o.body.length)
@@ -141,8 +142,8 @@ export function parquet(o) {
         if (e.uuid) t.struct(10, (t) => t.struct(14, () => {}));
       }),
     )
-    .i64(3, rows * (o.groups ?? 1))
-    .list(4, 12, Array.from({ length: groups }, () => 0), (t) =>
+    .i64(3, Array.from({ length: o.groups ?? 1 }, (_, g) => rowsOf(g)).reduce((a, b) => a + b, 0))
+    .list(4, 12, Array.from({ length: groups }, (_, g) => g), (t, g) =>
       t.inner((t) => {
         t.list(1, 12, leaves, (t, leaf) =>
           t.inner((t) => {
@@ -153,7 +154,7 @@ export function parquet(o) {
               t.i32(1, o.type ?? leaf.type ?? INT32);
               t.list(2, 5, [0, 3], (t, e) => t.zigzag(e));
               t.list(3, 8, [leaf.name], (t, s) => t.bytes(s));
-              t.i32(4, o.codecOf?.(k) ?? o.codec ?? 0).i64(5, rows).i64(6, o.chunkUncompressed ?? page.length).i64(7, size);
+              t.i32(4, o.codecOf?.(k) ?? o.codec ?? 0).i64(5, rowsOf(g)).i64(6, o.chunkUncompressed ?? page.length).i64(7, size);
               t.i64(9, start);
               if (o.dictionary) t.i64(11, start);
               o.chunkMeta?.(t);
@@ -162,7 +163,7 @@ export function parquet(o) {
             k++;
           }),
         );
-        t.i64(2, page.length).i64(3, rows);
+        t.i64(2, page.length).i64(3, rowsOf(g));
       }),
     );
   if (o.kv) footer.list(5, 12, o.kv, (t, [k, v]) => t.inner((t) => t.binary(1, k).binary(2, v)));
